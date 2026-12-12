@@ -20,7 +20,7 @@ jobs:
 
       - uses: actions/setup-dotnet@v4
         with:
-          global-json-path: global.json
+          global-json-file: global.json
 
       - name: Test (exclude shell integration)
         run: dotnet test -c Release --filter "FullyQualifiedName!~ShellHabitatTests"
