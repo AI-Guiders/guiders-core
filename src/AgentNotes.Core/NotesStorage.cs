@@ -189,11 +189,29 @@ public sealed partial class NotesStorage
 
         var doc = _conceptReader.Read(full);
         var outline = doc.ExtractOutline();
-        var heading = outline.Sections.FirstOrDefault(h =>
-            string.Equals(h.Id, sectionKey, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(h.Title, sectionKey, StringComparison.OrdinalIgnoreCase));
-        if (heading is not null)
-            return SliceTextByLines(full, heading.StartLine1Based, heading.EndLine1Based - heading.StartLine1Based + 1);
+        var headingIdx = -1;
+        for (var i = 0; i < outline.Sections.Count; i++)
+        {
+            var h = outline.Sections[i];
+            if (string.Equals(h.Id, sectionKey, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(h.Title, sectionKey, StringComparison.OrdinalIgnoreCase))
+            {
+                headingIdx = i;
+                break;
+            }
+        }
+
+        if (headingIdx >= 0)
+        {
+            var heading = outline.Sections[headingIdx];
+            var nextHeading = outline.Sections
+                .Skip(headingIdx + 1)
+                .FirstOrDefault(s => s.Level <= heading.Level);
+            var endLine = nextHeading is not null
+                ? nextHeading.StartLine1Based - 1
+                : SplitToLines(full).Length;
+            return SliceTextByLines(full, heading.StartLine1Based, endLine - heading.StartLine1Based + 1).TrimEnd();
+        }
 
         var available = blocks.Count > 0
             ? blocks.Select(b => b.Id).Distinct(StringComparer.Ordinal)
