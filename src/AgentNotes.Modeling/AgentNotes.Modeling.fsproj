@@ -10,7 +10,6 @@
     <Company>AIGuiders</Company>
     <Description>Pure functional F# domain model for the Atlas OKF profile, contour/layer/transfer algebra, and bundle graph (ADR 022 / ADR 026 / ADR 028).</Description>
     <PackageTags>agent-notes;okf;atlas;fsharp;graphs;modeling</PackageTags>
-    <PackageReadmeFile>README.md</PackageReadmeFile>
     <Nullable>enable</Nullable>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);FS3261;FS0025;FS0104</NoWarn>
@@ -35,7 +34,6 @@
     <Compile Include="AtlasProfile.fs" />
     <Compile Include="AtlasValidation.fs" />
     <Compile Include="OkfBundleGraph.fs" />
-    <None Include="README.md" Pack="true" PackagePath="\" />
   </ItemGroup>
 
 </Project>
