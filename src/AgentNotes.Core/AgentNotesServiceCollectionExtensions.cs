@@ -34,7 +34,9 @@ public static class AgentNotesServiceCollectionExtensions
             sp.GetRequiredService<MarkdownFormatReader>());
 
         services.TryAddSingleton<NotesStorage>(sp =>
-            new NotesStorage(sp.GetRequiredService<IConceptFormatReader>()));
+            new NotesStorage(
+                sp.GetRequiredService<IConceptFormatReader>(),
+                sp.GetRequiredService<IBundleValidator>()));
 
         return services;
     }

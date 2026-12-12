@@ -41,6 +41,15 @@ type Contour =
     | Public
     | Custom of string
 
+    member this.WireValue =
+        match this with
+        | Personal -> "u"
+        | PersonalHuman -> "u-human"
+        | PersonalAi -> "u-ai"
+        | Group -> "g"
+        | Public -> "o"
+        | Custom other -> other
+
 [<RequireQualifiedAccess>]
 module Contour =
 
