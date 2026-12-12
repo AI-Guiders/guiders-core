@@ -1,12 +1,11 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
-    <ImplicitUsings>enable</ImplicitUsings>
+    <TargetFramework>net11.0</TargetFramework>
     <Nullable>enable</Nullable>
-    <LangVersion>14</LangVersion>
-    <RootNamespace>AgentNotes.Okf.Tests</RootNamespace>
     <IsPackable>false</IsPackable>
+    <RootNamespace>AgentNotes.Modeling.Tests</RootNamespace>
+    <NoWarn>$(NoWarn);FS3261;FS0025;FS0104</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>
@@ -16,12 +15,14 @@
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
-    <PackageReference Include="FsCheck.Xunit" Version="2.16.6" />
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\src\AgentNotes.Okf\AgentNotes.Okf.csproj" />
-    <ProjectReference Include="..\..\src\AgentNotes.Core\AgentNotes.Core.csproj" />
+    <ProjectReference Include="..\..\src\AgentNotes.Modeling\AgentNotes.Modeling.fsproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="AtlasModelingTests.fs" />
   </ItemGroup>
 
 </Project>

@@ -1,0 +1,39 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <RootNamespace>AgentNotes.Modeling</RootNamespace>
+    <AssemblyName>AgentNotes.Modeling</AssemblyName>
+    <PackageId>AIGuiders.AgentNotes.Modeling</PackageId>
+    <Version>3.1.0</Version>
+    <Authors>Dmitry Karataev; AIGuiders</Authors>
+    <Company>AIGuiders</Company>
+    <Description>Pure functional F# domain model for the Atlas OKF profile, contour/layer/transfer algebra, and bundle graph (ADR 022 / ADR 026 / ADR 028).</Description>
+    <PackageTags>agent-notes;okf;atlas;fsharp;graphs;modeling</PackageTags>
+    <Nullable>enable</Nullable>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);FS3261;FS0025;FS0104</NoWarn>
+    <OpenKnowledgeFormatRoot Condition="'$(OpenKnowledgeFormatRoot)' == ''">$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\..\open-knowledge-format'))</OpenKnowledgeFormatRoot>
+    <GuidersFSharpRoot Condition="'$(GuidersFSharpRoot)' == ''">$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\..\guiders-fsharp'))</GuidersFSharpRoot>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="OpenKnowledgeFormat" Version="0.3.0" Condition="!Exists('$(OpenKnowledgeFormatRoot)\src\OpenKnowledgeFormat\OpenKnowledgeFormat.csproj')" />
+    <PackageReference Include="AIGuiders.Platform.Modeling.Graphs" Version="0.2.0" Condition="!Exists('$(GuidersFSharpRoot)\src\AIGuiders.Platform.Modeling.Graphs\AIGuiders.Platform.Modeling.Graphs.fsproj')" />
+  </ItemGroup>
+
+  <ItemGroup Condition="Exists('$(OpenKnowledgeFormatRoot)\src\OpenKnowledgeFormat\OpenKnowledgeFormat.csproj')">
+    <ProjectReference Include="$(OpenKnowledgeFormatRoot)\src\OpenKnowledgeFormat\OpenKnowledgeFormat.csproj" />
+  </ItemGroup>
+
+  <ItemGroup Condition="Exists('$(GuidersFSharpRoot)\src\AIGuiders.Platform.Modeling.Graphs\AIGuiders.Platform.Modeling.Graphs.fsproj')">
+    <ProjectReference Include="$(GuidersFSharpRoot)\src\AIGuiders.Platform.Modeling.Graphs\AIGuiders.Platform.Modeling.Graphs.fsproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="AtlasProfile.fs" />
+    <Compile Include="AtlasValidation.fs" />
+    <Compile Include="OkfBundleGraph.fs" />
+  </ItemGroup>
+
+</Project>

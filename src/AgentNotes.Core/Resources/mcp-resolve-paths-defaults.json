@@ -1,5 +1,4 @@
 {
   "version": 1,
-  "workspace_scope_map": "work/local/workspace-scope-map.md",
-  "scope_alias_map": "work/local/scope-alias-map.md"
+  "workspace_scope_map": "work/local/workspace-scope-map.md"
 }

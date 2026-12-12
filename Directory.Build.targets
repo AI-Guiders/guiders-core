@@ -2,4 +2,14 @@
   <PropertyGroup>
     <NoWarn>$(NoWarn);CS1591;CS0419</NoWarn>
   </PropertyGroup>
+
+  <!-- NuGet-facing readme convention: a project with NUGET.md next to its
+       project file ships that file as the package README (PackageReadmeFile). -->
+  <PropertyGroup Condition="Exists('$(MSBuildProjectDirectory)/NUGET.md')">
+    <PackageReadmeFile>NUGET.md</PackageReadmeFile>
+  </PropertyGroup>
+
+  <ItemGroup Condition="Exists('$(MSBuildProjectDirectory)/NUGET.md')">
+    <None Include="NUGET.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
 </Project>

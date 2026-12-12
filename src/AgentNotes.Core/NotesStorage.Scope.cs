@@ -1,18 +1,36 @@
 using System.Text;
+using AgentNotes.Modeling;
+using OpenKnowledgeFormat;
 
 namespace AgentNotes.Core;
 
 public sealed partial class NotesStorage
 {
-    /// <summary>Reads scope alias file (path from TOML <c>[workspace]</c> or embedded defaults). No hardcoded alias table in code.</summary>
+    /// <summary>
+    /// Builds the scope alias map (KB ADR 028):
+    /// 1) Reads <c>aliases:</c> and <c>scope:</c> from OKF <c>Project Card</c> frontmatter under <c>knowledge/work/projects/*/*/README.md</c> via <c>SharpYaml</c>.
+    /// 2) Also merges any single-token alias lines (<c>alias =&gt; scope</c>) present in <c>workspace-scope-map.md</c> or an optional legacy <c>scope-alias-map.md</c>.
+    /// </summary>
     private static IReadOnlyDictionary<string, string> LoadScopeAliasesMerged()
     {
         var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         try
         {
             var root = ResolveKnowledgeRoot(null);
-            var (_, aliasRel) = ReadWorkspacePathsOrDefaults(root);
-            MergeScopeAliasFile(Path.Combine(root, KnowledgeDirName, aliasRel.Replace('/', Path.DirectorySeparatorChar)), dict);
+            var knowledgeDir = Path.Combine(root, KnowledgeDirName);
+            MergeProjectCardScopeAliases(knowledgeDir, dict);
+
+            var (workspaceRel, aliasRel) = ReadWorkspacePathsOrDefaults(root);
+            if (!string.IsNullOrWhiteSpace(workspaceRel))
+            {
+                MergeScopeAliasFile(Path.Combine(knowledgeDir, workspaceRel.Replace('/', Path.DirectorySeparatorChar)), dict);
+            }
+
+            if (!string.IsNullOrWhiteSpace(aliasRel)
+                && !string.Equals(aliasRel, workspaceRel, StringComparison.OrdinalIgnoreCase))
+            {
+                MergeScopeAliasFile(Path.Combine(knowledgeDir, aliasRel.Replace('/', Path.DirectorySeparatorChar)), dict);
+            }
         }
         catch (ArgumentException)
         {
@@ -25,12 +43,99 @@ public sealed partial class NotesStorage
         return dict;
     }
 
+    private static void MergeProjectCardScopeAliases(string knowledgeDir, IDictionary<string, string> sink)
+    {
+        var projectsRoot = Path.Combine(knowledgeDir, "work", "projects");
+        if (!Directory.Exists(projectsRoot))
+            return;
+
+        string[] scopeDirs;
+        try
+        {
+            scopeDirs = Directory.GetDirectories(projectsRoot);
+        }
+        catch
+        {
+            return;
+        }
+
+        var scopeCards = new List<(string Scope, string Project, IReadOnlyList<string> Aliases, bool IsScopeHub)>();
+
+        foreach (var scopeDir in scopeDirs)
+        {
+            var dirScopeName = Path.GetFileName(scopeDir).Trim().ToLowerInvariant();
+            if (dirScopeName.Length == 0 || dirScopeName.StartsWith('_'))
+                continue;
+
+            string[] projectDirs;
+            try
+            {
+                projectDirs = Directory.GetDirectories(scopeDir);
+            }
+            catch
+            {
+                continue;
+            }
+
+            foreach (var projectDir in projectDirs)
+            {
+                var readme = Path.Combine(projectDir, "README.md");
+                if (!File.Exists(readme))
+                    continue;
+
+                string text;
+                try
+                {
+                    text = File.ReadAllText(readme, Encoding.UTF8);
+                }
+                catch
+                {
+                    continue;
+                }
+
+                if (!ConceptFormatReader.Default.TryReadFrontmatter(text, out var fm) || fm is null)
+                    continue;
+
+                var atlas = AtlasProfile.FromDto(fm.GetExtension<AtlasProfileDto>());
+                var scope = (atlas.ScopeOrNull ?? dirScopeName).Trim().ToLowerInvariant();
+                if (scope.Length == 0)
+                    continue;
+
+                var project = (atlas.ProjectOrNull ?? Path.GetFileName(projectDir)).Trim().ToLowerInvariant();
+                var aliases = atlas.AliasList;
+                var isHub = string.Equals(project, scope, StringComparison.OrdinalIgnoreCase)
+                    || projectDirs.Length == 1;
+
+                scopeCards.Add((scope, project, aliases, isHub));
+            }
+        }
+
+        // Non-hub project cards first, then scope-hub cards so hub aliases (e.g. DTS, CP, PTL, HRV) win for scope resolution.
+        foreach (var card in scopeCards.OrderBy(c => c.IsScopeHub ? 1 : 0))
+        {
+            foreach (var rawAlias in card.Aliases)
+            {
+                var alias = rawAlias?.Trim().ToLowerInvariant();
+                if (!string.IsNullOrEmpty(alias) && LooksLikeScopeAliasKey(alias))
+                {
+                    sink[alias] = card.Scope;
+                }
+            }
+        }
+    }
+
     private static void MergeScopeAliasFile(string path, IDictionary<string, string> sink)
     {
         if (!File.Exists(path))
             return;
 
         var text = File.ReadAllText(path, Encoding.UTF8);
+        var doc = ConceptFormatReader.Default.Read(text);
+        if (doc.FrontmatterBlock is not null)
+        {
+            text = ConceptFormatReader.Default.Write(doc.WithoutFrontmatter());
+        }
+
         foreach (var line in text.Replace("\r\n", "\n").Split('\n'))
         {
             var parsed = ParseScopeMapLine(line);

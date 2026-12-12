@@ -1,12 +1,13 @@
 using System.Text;
 using System.Text.Json;
+using OpenKnowledgeFormat;
 
 namespace AgentNotes.Core;
 
 /// <summary>CDP-ADR-0210: federated corpus recall helpers (scope-first rank, substring search).</summary>
 internal static class KnowledgeCorpusRecall
 {
-    private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
+    private static readonly JsonSerializerOptions JsonOptions = AigJson.Indented;
 
     internal sealed record RecallHints(string? ResolvedScope, string? PrimaryProjectId, bool ScopeOnly);
 
@@ -174,17 +175,6 @@ internal static class KnowledgeCorpusRecall
         }
     }
 
-    private static string ExtractPreview(string text)
-    {
-        var lines = text.Split(['\r', '\n'], StringSplitOptions.None);
-        foreach (var raw in lines)
-        {
-            var line = raw.Trim();
-            if (line.Length == 0)
-                continue;
-            return line.Length <= 200 ? line : line[..197] + "...";
-        }
-
-        return "";
-    }
+    private static string ExtractPreview(string text) =>
+        ConceptFormatReader.Default.Read(text).ExtractPreview(200).Summary;
 }

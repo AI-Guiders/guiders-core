@@ -11,6 +11,8 @@ internal sealed class AgentNotesMcpConfigDocument
 
     public StatusSection? Status { get; set; }
 
+    public GitSection? Git { get; set; }
+
     public LocalSettings Materialize(AgentNotesMcpConfigDocument embeddedDefaults)
     {
         var schemaVersion = Version > 0 ? Version : embeddedDefaults.Version;
@@ -24,6 +26,8 @@ internal sealed class AgentNotesMcpConfigDocument
 
         var status = StatusSection.Resolve(embeddedDefaults.Status, Status);
 
+        var git = GitSection.Resolve(Git);
+
         return new LocalSettings
         {
             SchemaVersion = schemaVersion,
@@ -31,7 +35,8 @@ internal sealed class AgentNotesMcpConfigDocument
             KnowledgeRoots = knowledge.NamedRoots,
             ReadOnlyKnowledgeRoots = knowledge.ReadOnlyRoots,
             Workspace = workspace,
-            Status = status
+            Status = status,
+            Git = git
         };
     }
 }
@@ -106,7 +111,7 @@ internal sealed class WorkspaceSection
     {
         DefaultScope = "example",
         ScopeMap = "example/workspace-scope-map-v1.md",
-        ScopeAliases = "example/scope-alias-map-v1.md"
+        ScopeAliases = "example/workspace-scope-map-v1.md"
     };
 
     public string? DefaultScope { get; set; }
@@ -134,13 +139,19 @@ internal sealed class WorkspaceSection
         };
     }
 
-    private WorkspaceSettings ToRuntimeSettings() =>
-        new()
+    private WorkspaceSettings ToRuntimeSettings()
+    {
+        var mapRel = KnowledgeRelativePath.Normalize(ScopeMap ?? Example.ScopeMap!);
+        var aliasRel = string.IsNullOrWhiteSpace(ScopeAliases)
+            ? mapRel
+            : KnowledgeRelativePath.Normalize(ScopeAliases);
+        return new()
         {
             DefaultScope = (DefaultScope ?? Example.DefaultScope)!.Trim(),
-            ScopeMapRelative = KnowledgeRelativePath.Normalize(ScopeMap ?? Example.ScopeMap!),
-            ScopeAliasMapRelative = KnowledgeRelativePath.Normalize(ScopeAliases ?? Example.ScopeAliases!)
+            ScopeMapRelative = mapRel,
+            ScopeAliasMapRelative = aliasRel
         };
+    }
 }
 
 internal sealed class StatusSection
@@ -178,6 +189,17 @@ internal sealed class StatusSection
 internal sealed class StatusPreviewSection
 {
     public string? Workspace { get; set; }
+}
+
+/// <summary>[git] section (ADR-027): path to the git binary; empty = PATH lookup.</summary>
+internal sealed class GitSection
+{
+    public string? Path { get; set; }
+
+    public static GitSettings Resolve(GitSection? user) => new()
+    {
+        Path = user?.Path?.Trim() ?? ""
+    };
 }
 
 internal readonly record struct ResolvedKnowledge(

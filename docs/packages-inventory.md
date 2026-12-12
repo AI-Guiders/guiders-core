@@ -9,6 +9,7 @@
 | `src/Cdp.Ignite.Client` | `AIGuiders.Cdp.Ignite.Client` | cdp-ignite-client |
 | `src/Cdp.Lsp.Core` | `AIGuiders.Cdp.Lsp.Core` | lsp-lang |
 | `src/AgentNotes.Core` | `AIGuiders.AgentNotes.Core` | agent-notes-core |
+| `src/AgentNotes.Modeling` | `AIGuiders.AgentNotes.Modeling` | (new, F# OKF + Atlas model & graph) |
 | `src/AgentNotes.Mcp.Hosting` | (library, no standalone nupkg) | agent-notes-mcp |
 | `src/AgentTaskKnowledge.Core` | `AIGuiders.AgentTaskKnowledge.Core` | agent-task-knowledge-core |
 | `src/AgentFindings.Core` | `AIGuiders.AgentFindings.Core` | agent-findings-core |
