@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using AgentNotes.Modeling;
 using OpenKnowledgeFormat;
 
 namespace AgentNotes.Core;
@@ -15,16 +16,26 @@ public sealed partial class NotesStorage
 
     private readonly object _sync = new();
     private readonly IConceptFormatReader _conceptReader;
+    private readonly IBundleValidator _bundleValidator;
 
     public NotesStorage()
-        : this(ConceptFormatReader.Default)
+        : this(ConceptFormatReader.Default, CreateDefaultBundleValidator())
     {
     }
 
     public NotesStorage(IConceptFormatReader conceptReader)
+        : this(conceptReader, CreateDefaultBundleValidator())
+    {
+    }
+
+    public NotesStorage(IConceptFormatReader conceptReader, IBundleValidator bundleValidator)
     {
         _conceptReader = conceptReader ?? throw new ArgumentNullException(nameof(conceptReader));
+        _bundleValidator = bundleValidator ?? throw new ArgumentNullException(nameof(bundleValidator));
     }
+
+    private static BundleValidator CreateDefaultBundleValidator() =>
+        new(profiles: [KnowledgeProfile.FromType<AtlasProfileDto>("atlas")]);
     private static readonly Regex SectionRegex = new(
         @"<!--\s*section:(?<id>[A-Za-z0-9._-]+)\s*-->\s*(?<content>.*?)\s*<!--\s*/section:\k<id>\s*-->",
         RegexOptions.Singleline | RegexOptions.Compiled);
@@ -380,8 +391,12 @@ public sealed partial class NotesStorage
             scopeOnly);
     }
 
-    private void InvalidateKnowledgeTagIndex(string repoRoot) =>
-        KnowledgeTagIndex.Invalidate(Path.Combine(repoRoot, KnowledgeDirName));
+    private void InvalidateKnowledgeTagIndex(string repoRoot)
+    {
+        var knowledgeDir = Path.Combine(repoRoot, KnowledgeDirName);
+        KnowledgeTagIndex.Invalidate(knowledgeDir);
+        InvalidateKnowledgeGraphCache(knowledgeDir);
+    }
 
     private static readonly JsonSerializerOptions JsonOptions = AigJson.Indented;
 
