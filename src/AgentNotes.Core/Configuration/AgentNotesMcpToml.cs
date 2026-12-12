@@ -1,24 +1,18 @@
 using System.Text;
-using System.Text.Json;
+using AgentNotes.Core.Sources;
 using Tomlyn;
 
 namespace AgentNotes.Core.Configuration;
 
 internal static class AgentNotesMcpToml
 {
-    internal static readonly TomlSerializerOptions Options = new()
-    {
-        PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
-    };
-
     internal static T Deserialize<T>(string text, string label) where T : class
     {
         try
         {
-            return TomlSerializer.Deserialize<T>(text, Options)
-                ?? throw new InvalidOperationException($"Invalid TOML ({label}): empty document.");
+            return SourceCatalog.FromText(text, TomlFormatReader<T>.SnakeCase, label).Load();
         }
-        catch (TomlException ex)
+        catch (Exception ex) when (ex is InvalidOperationException or TomlException or ArgumentException)
         {
             throw new InvalidOperationException($"Invalid TOML ({label}): {ex.Message}", ex);
         }

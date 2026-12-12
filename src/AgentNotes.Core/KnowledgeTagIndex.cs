@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
+using OpenKnowledgeFormat;
 
 namespace AgentNotes.Core;
 
@@ -472,32 +473,8 @@ public static partial class KnowledgeTagIndex
         }
     }
 
-    private static string ExtractPreview(string text)
-    {
-        var lines = text.Split(['\r', '\n'], StringSplitOptions.None);
-        var buf = new List<string>();
-        foreach (var raw in lines)
-        {
-            var line = raw.Trim();
-            if (line.Length == 0)
-            {
-                if (buf.Count > 0) break;
-                continue;
-            }
-            if (line.StartsWith('#')) continue;
-            if (line.StartsWith("**Tags:**", StringComparison.OrdinalIgnoreCase)) continue;
-            if (line.StartsWith("**Domain:**", StringComparison.OrdinalIgnoreCase)) continue;
-            if (line.StartsWith("**project-id:**", StringComparison.OrdinalIgnoreCase)) continue;
-            if (line.StartsWith("**Статус:**", StringComparison.OrdinalIgnoreCase)) continue;
-            if (line.StartsWith("**Status:**", StringComparison.OrdinalIgnoreCase)) continue;
-            if (line.StartsWith("**Связь:**", StringComparison.OrdinalIgnoreCase)) continue;
-            if (line.StartsWith("---")) continue;
-            buf.Add(line);
-            if (buf.Count >= 3) break;
-        }
-        var s = string.Join(" ", buf);
-        return s.Length <= 320 ? s : s[..317] + "...";
-    }
+    private static string ExtractPreview(string text) =>
+        ConceptFormatReader.Default.Read(text).ExtractPreview(320).Summary;
 
     private sealed record CacheEntry(string Stamp, IndexData Data);
     private sealed record IndexData(

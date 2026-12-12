@@ -111,7 +111,7 @@ internal sealed class WorkspaceSection
     {
         DefaultScope = "example",
         ScopeMap = "example/workspace-scope-map-v1.md",
-        ScopeAliases = "example/scope-alias-map-v1.md"
+        ScopeAliases = "example/workspace-scope-map-v1.md"
     };
 
     public string? DefaultScope { get; set; }
@@ -139,13 +139,19 @@ internal sealed class WorkspaceSection
         };
     }
 
-    private WorkspaceSettings ToRuntimeSettings() =>
-        new()
+    private WorkspaceSettings ToRuntimeSettings()
+    {
+        var mapRel = KnowledgeRelativePath.Normalize(ScopeMap ?? Example.ScopeMap!);
+        var aliasRel = string.IsNullOrWhiteSpace(ScopeAliases)
+            ? mapRel
+            : KnowledgeRelativePath.Normalize(ScopeAliases);
+        return new()
         {
             DefaultScope = (DefaultScope ?? Example.DefaultScope)!.Trim(),
-            ScopeMapRelative = KnowledgeRelativePath.Normalize(ScopeMap ?? Example.ScopeMap!),
-            ScopeAliasMapRelative = KnowledgeRelativePath.Normalize(ScopeAliases ?? Example.ScopeAliases!)
+            ScopeMapRelative = mapRel,
+            ScopeAliasMapRelative = aliasRel
         };
+    }
 }
 
 internal sealed class StatusSection

@@ -14,6 +14,7 @@
     <Description>Shared storage, hot-context routing, and embedded defaults for Agent Notes (MCP host and Cascade IDE).</Description>
     <PackageTags>agent-notes;mcp;modelcontextprotocol;cascade-ide</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
+    <OpenKnowledgeFormatRoot Condition="'$(OpenKnowledgeFormatRoot)' == ''">$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\..\open-knowledge-format'))</OpenKnowledgeFormatRoot>
   </PropertyGroup>
 
   <ItemGroup>
@@ -24,7 +25,18 @@
 
   <ItemGroup>
     <PackageReference Include="Tomlyn" Version="2.10.1" />
+    <PackageReference Include="SharpYaml" Version="3.18.0" />
+    <PackageReference Include="Markdig" Version="1.6.0" />
     <PackageReference Include="AIGuiders.Cli" Version="1.1.1" />
+    <PackageReference Include="OpenKnowledgeFormat" Version="0.3.0" Condition="!Exists('$(OpenKnowledgeFormatRoot)\src\OpenKnowledgeFormat\OpenKnowledgeFormat.csproj')" />
+  </ItemGroup>
+
+  <ItemGroup Condition="Exists('$(OpenKnowledgeFormatRoot)\src\OpenKnowledgeFormat\OpenKnowledgeFormat.csproj')">
+    <ProjectReference Include="$(OpenKnowledgeFormatRoot)\src\OpenKnowledgeFormat\OpenKnowledgeFormat.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\AgentNotes.Modeling\AgentNotes.Modeling.fsproj" />
   </ItemGroup>
 
   <ItemGroup>

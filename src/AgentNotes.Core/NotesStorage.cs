@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using OpenKnowledgeFormat;
 
 namespace AgentNotes.Core;
 
@@ -13,6 +14,17 @@ public sealed partial class NotesStorage
     private const string KnowledgeDirName = "knowledge";
 
     private readonly object _sync = new();
+    private readonly IConceptFormatReader _conceptReader;
+
+    public NotesStorage()
+        : this(ConceptFormatReader.Default)
+    {
+    }
+
+    public NotesStorage(IConceptFormatReader conceptReader)
+    {
+        _conceptReader = conceptReader ?? throw new ArgumentNullException(nameof(conceptReader));
+    }
     private static readonly Regex SectionRegex = new(
         @"<!--\s*section:(?<id>[A-Za-z0-9._-]+)\s*-->\s*(?<content>.*?)\s*<!--\s*/section:\k<id>\s*-->",
         RegexOptions.Singleline | RegexOptions.Compiled);
@@ -167,41 +179,89 @@ public sealed partial class NotesStorage
         var full = File.ReadAllText(fullPath, Encoding.UTF8);
         var previewCap = Math.Clamp(previewLines, 1, 40);
         var blocks = SectionMarkup.EnumerateCompleteBlocks(full);
-        var sectionIds = blocks.Select(b => b.Id).Distinct(StringComparer.Ordinal).ToArray();
-
-        object? preferred = null;
-        foreach (var preferId in new[] { "meta", "summary" })
+        if (blocks.Count > 0)
         {
-            var hit = blocks.FirstOrDefault(b => string.Equals(b.Id, preferId, StringComparison.Ordinal));
-            if (hit is null)
-                continue;
-            preferred = new { id = hit.Id, content = hit.Content };
-            break;
+            var sectionIds = blocks.Select(b => b.Id).Distinct(StringComparer.Ordinal).ToArray();
+
+            object? preferred = null;
+            foreach (var preferId in new[] { "meta", "summary" })
+            {
+                var hit = blocks.FirstOrDefault(b => string.Equals(b.Id, preferId, StringComparison.Ordinal));
+                if (hit is null)
+                    continue;
+                preferred = new { id = hit.Id, content = hit.Content };
+                break;
+            }
+
+            var sections = blocks.Select(b =>
+            {
+                var lines = SplitToLines(b.Content);
+                var preview = lines.Length == 0
+                    ? ""
+                    : string.Join("\n", lines, 0, Math.Min(previewCap, lines.Length));
+                return new
+                {
+                    id = b.Id,
+                    preview,
+                    line_count = lines.Length,
+                };
+            }).ToArray();
+
+            return JsonSerializer.Serialize(new
+            {
+                mode = "outline",
+                file_path = filePath,
+                ok = true,
+                section_ids = sectionIds,
+                preferred,
+                sections,
+                has_section_markers = true,
+            }, JsonOptions);
         }
 
-        var sections = blocks.Select(b =>
+        var okfDoc = _conceptReader.Read(full);
+        var outline = okfDoc.ExtractOutline();
+        var headingSections = outline.Sections;
+        var headingIds = headingSections.Select(h => h.Id).ToArray();
+        var mdSections = headingSections.Select(h =>
         {
-            var lines = SplitToLines(b.Content);
+            var lines = SplitToLines(h.Preview);
             var preview = lines.Length == 0
                 ? ""
                 : string.Join("\n", lines, 0, Math.Min(previewCap, lines.Length));
             return new
             {
-                id = b.Id,
+                id = h.Id,
+                title = h.Title,
+                level = h.Level,
+                first_line = h.StartLine1Based,
+                last_line = h.EndLine1Based,
                 preview,
-                line_count = lines.Length,
+                line_count = Math.Max(1, h.EndLine1Based - h.StartLine1Based + 1),
             };
         }).ToArray();
+
+        object? frontmatterSummary = okfDoc.Frontmatter is null
+            ? null
+            : new
+            {
+                type = okfDoc.Frontmatter.Type,
+                title = okfDoc.Frontmatter.Title,
+                description = okfDoc.Frontmatter.Description,
+                status = okfDoc.Frontmatter.Status,
+                tags = okfDoc.Frontmatter.Tags,
+            };
 
         return JsonSerializer.Serialize(new
         {
             mode = "outline",
             file_path = filePath,
             ok = true,
-            section_ids = sectionIds,
-            preferred,
-            sections,
-            has_section_markers = blocks.Count > 0,
+            frontmatter = frontmatterSummary,
+            section_ids = headingIds,
+            preferred = frontmatterSummary,
+            sections = mdSections,
+            has_section_markers = false,
         }, JsonOptions);
     }
 

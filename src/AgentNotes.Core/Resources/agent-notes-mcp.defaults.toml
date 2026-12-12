@@ -5,7 +5,6 @@ version = 1
 [workspace]
 default_scope = "example"
 scope_map = "example/workspace-scope-map-v1.md"
-scope_aliases = "example/scope-alias-map-v1.md"
 
 [status]
 enabled = false

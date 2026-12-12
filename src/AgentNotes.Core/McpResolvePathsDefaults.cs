@@ -26,9 +26,9 @@ internal static class McpResolvePathsDefaults
         {
             var dto = JsonSerializer.Deserialize<McpResolvePathsConfigModel>(text, JsonOptions);
             if (dto is not null
-                && TryValidateKnowledgePath(dto.WorkspaceScopeMap, out var ws)
-                && TryValidateKnowledgePath(dto.ScopeAliasMap, out var al))
+                && TryValidateKnowledgePath(dto.WorkspaceScopeMap, out var ws))
             {
+                var al = TryValidateKnowledgePath(dto.ScopeAliasMap, out var parsedAl) ? parsedAl : ws;
                 return (ws, al);
             }
         }
@@ -61,7 +61,7 @@ internal static class McpResolvePathsDefaults
     {
         internal static readonly (string WorkspaceScopeMapRelative, string ScopeAliasMapRelative) Pair = (
             "work/local/workspace-scope-map.md",
-            "work/local/scope-alias-map.md");
+            "work/local/workspace-scope-map.md");
     }
 }
 

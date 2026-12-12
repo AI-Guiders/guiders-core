@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using OpenKnowledgeFormat;
 
 namespace AgentNotes.Core;
 
@@ -174,17 +175,6 @@ internal static class KnowledgeCorpusRecall
         }
     }
 
-    private static string ExtractPreview(string text)
-    {
-        var lines = text.Split(['\r', '\n'], StringSplitOptions.None);
-        foreach (var raw in lines)
-        {
-            var line = raw.Trim();
-            if (line.Length == 0)
-                continue;
-            return line.Length <= 200 ? line : line[..197] + "...";
-        }
-
-        return "";
-    }
+    private static string ExtractPreview(string text) =>
+        ConceptFormatReader.Default.Read(text).ExtractPreview(200).Summary;
 }
