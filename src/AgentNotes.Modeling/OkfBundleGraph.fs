@@ -33,7 +33,7 @@ type BundleNodeSort =
 /// <summary>Rich node payload for a resolved OKF concept inside the bundle graph.</summary>
 type ConceptNodeData =
     { Id: ConceptId
-      Type: string
+      Kind: ConceptKind
       Title: string
       Status: LifecycleStatus
       Trust: TrustTier
@@ -62,6 +62,7 @@ type BundleEdgeKind =
     | AttesterRef
     | DependsOn
     | RelatedWorld
+    | Implementation
 
 /// <summary>Typed directed edge inside an OKF bundle graph.</summary>
 type BundleEdge =
@@ -124,7 +125,7 @@ module OkfBundleGraph =
                 else
                     BundleNode.Concept
                         { Id = ConceptId.FromRelativePath rel
-                          Type = "Concept"
+                          Kind = ConceptKind.Custom "Concept"
                           Title = rel
                           Status = LifecycleStatus.Stable
                           Trust = TrustTier.Unverified
@@ -153,7 +154,7 @@ module OkfBundleGraph =
             | Some rel ->
                 BundleNode.Concept
                     { Id = ConceptId.FromRelativePath rel
-                      Type = "Concept"
+                      Kind = ConceptKind.Custom "Concept"
                       Title = rel
                       Status = LifecycleStatus.Stable
                       Trust = TrustTier.Unverified
@@ -191,9 +192,9 @@ module OkfBundleGraph =
             parsedDocs
             |> List.map (fun (_, id, doc, fm) ->
                 let atlas = AtlasProfile.FromDocument doc
-                let conceptType =
-                    if String.IsNullOrWhiteSpace fm.Type then "Concept"
-                    else fm.Type.Trim()
+                let conceptKind =
+                    ConceptKind.parse fm.Type
+                    |> Option.defaultValue (ConceptKind.Custom "Concept")
                 let title =
                     if String.IsNullOrWhiteSpace fm.Title then id.Value
                     else fm.Title.Trim()
@@ -203,7 +204,7 @@ module OkfBundleGraph =
                     | t -> Seq.toList t
                 BundleNode.Concept
                     { Id = id
-                      Type = conceptType
+                      Kind = conceptKind
                       Title = title
                       Status = doc.GetLifecycleStatus()
                       Trust = doc.GetTrustTier()
@@ -233,27 +234,41 @@ module OkfBundleGraph =
 
                 let supersedesEdges =
                     atlas.Supersedes
-                    |> List.map (fun sup ->
-                        let targetNode = resolveConceptRefNode bundle rel sup
+                    |> List.map (fun uri ->
+                        let rawTarget = uri.OriginalString
+                        let targetNode = resolveConceptRefNode bundle rel rawTarget
                         let edge =
                             { Kind = BundleEdgeKind.Supersedes
                               FieldName = Some "supersedes"
                               Line = None
-                              RawTarget = sup }
+                              RawTarget = rawTarget }
                         targetNode, { From = fromId; To = nodeIdOf targetNode; Edge = edge })
 
                 let dependsEdges =
                     atlas.DependsOn
-                    |> List.map (fun dep ->
-                        let targetNode = resolveConceptRefNode bundle rel dep
+                    |> List.map (fun uri ->
+                        let rawTarget = uri.OriginalString
+                        let targetNode = resolveConceptRefNode bundle rel rawTarget
                         let edge =
                             { Kind = BundleEdgeKind.DependsOn
                               FieldName = Some "depends_on"
                               Line = None
-                              RawTarget = dep }
+                              RawTarget = rawTarget }
                         targetNode, { From = fromId; To = nodeIdOf targetNode; Edge = edge })
 
-                linkEdges @ supersedesEdges @ dependsEdges)
+                let implementationEdges =
+                    atlas.Implementations
+                    |> List.map (fun uri ->
+                        let rawTarget = uri.OriginalString
+                        let targetNode = resolveTargetNode bundle rel rawTarget true
+                        let edge =
+                            { Kind = BundleEdgeKind.Implementation
+                              FieldName = Some "implementations"
+                              Line = None
+                              RawTarget = rawTarget }
+                        targetNode, { From = fromId; To = nodeIdOf targetNode; Edge = edge })
+
+                linkEdges @ supersedesEdges @ dependsEdges @ implementationEdges)
 
         let stubTargets =
             edgePairs
@@ -310,11 +325,71 @@ module OkfBundleGraph =
             (BundleNodeId.Concept toId.Value)
             graph
 
+    /// <summary>Incoming and outgoing edges for a concept node in the bundle graph.</summary>
+    let conceptConnections (conceptId: ConceptId) (graph: Graph<BundleNodeId, BundleNode, BundleEdge>) =
+        let nodeId = BundleNodeId.Concept conceptId.Value
+        let outgoing = Graph.outBindings nodeId graph |> List.ofSeq
+        let incoming = Graph.inBindings nodeId graph |> List.ofSeq
+        outgoing, incoming
+
+    /// <summary>Query typed concept nodes by optional structured fields (pure over the graph).</summary>
+    let queryConcepts
+        (kindFilter: ConceptKind option)
+        (worldFilter: WorldRef option)
+        (contourFilter: Contour option)
+        (layerFilter: MemoryLayer option)
+        (statusFilter: LifecycleStatus option)
+        (subdirFilter: string option)
+        (graph: Graph<BundleNodeId, BundleNode, BundleEdge>)
+        : ConceptNodeData list =
+        let subWant =
+            subdirFilter
+            |> Option.map (fun s -> s.Trim().Replace('\\', '/').Trim('/'))
+            |> Option.filter (fun s -> s.Length > 0 && s <> ".")
+
+        graph.Nodes.Values
+        |> Seq.choose (function
+            | BundleNode.Concept c -> Some c
+            | _ -> None)
+        |> Seq.filter (fun c ->
+            let okKind =
+                match kindFilter with
+                | None -> true
+                | Some k -> ConceptKind.equals k c.Kind
+            let okWorld =
+                match worldFilter with
+                | None -> true
+                | Some qw ->
+                    match c.Atlas.World with
+                    | Some tw -> WorldRef.matches qw tw
+                    | None -> false
+            let okContour =
+                match contourFilter with
+                | None -> true
+                | Some cf -> c.Atlas.Contour = Some cf
+            let okLayer =
+                match layerFilter with
+                | None -> true
+                | Some lf -> c.Atlas.Layer = Some lf
+            let okStatus =
+                match statusFilter with
+                | None -> true
+                | Some st -> c.Status = st
+            let okSubdir =
+                match subWant with
+                | None -> true
+                | Some dir ->
+                    c.Id.Value.Equals(dir, StringComparison.OrdinalIgnoreCase)
+                    || c.Id.Value.StartsWith($"{dir}/", StringComparison.OrdinalIgnoreCase)
+            okKind && okWorld && okContour && okLayer && okStatus && okSubdir)
+        |> Seq.sortBy (fun c -> c.Id.Value)
+        |> Seq.toList
+
     /// <summary>Render a subgraph or full bundle graph to deterministic Mermaid syntax.</summary>
     let toMermaid (graph: Graph<BundleNodeId, BundleNode, BundleEdge>) : string =
         let labelFn (id: BundleNodeId) (node: BundleNode) =
             match node with
-            | BundleNode.Concept data -> $"{data.Id.Value}\\n[{data.Type}]"
+            | BundleNode.Concept data -> $"{data.Id.Value}\\n[{data.Kind.WireValue}]"
             | _ -> id.AsDisplayString
 
         let opts =

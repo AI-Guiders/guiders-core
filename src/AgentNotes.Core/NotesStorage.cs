@@ -173,7 +173,9 @@ public sealed partial class NotesStorage
     /// </summary>
     public string OutlineKnowledgeFile(string? knowledgePath, string filePath, int previewLines = 5, string? knowledgeRootId = null)
     {
-        var fullPath = GetKnowledgeFilePath(knowledgePath, filePath, knowledgeRootId);
+        var root = ResolveKnowledgeRoot(knowledgePath, knowledgeRootId);
+        var knowledgeDir = Path.GetFullPath(Path.Combine(root, KnowledgeDirName));
+        var fullPath = GetKnowledgeFilePathFromRoot(root, filePath);
         if (!File.Exists(fullPath))
         {
             return JsonSerializer.Serialize(new
@@ -189,6 +191,38 @@ public sealed partial class NotesStorage
 
         var full = File.ReadAllText(fullPath, Encoding.UTF8);
         var previewCap = Math.Clamp(previewLines, 1, 40);
+
+        object? frontmatterSummary = null;
+        string? frontmatterError = null;
+        ConceptDocument? okfDoc = null;
+        try
+        {
+            okfDoc = _conceptReader.Read(full);
+            if (okfDoc.Frontmatter is not null)
+            {
+                var atlas = AtlasProfile.FromDocument(okfDoc);
+                frontmatterSummary = new
+                {
+                    type = okfDoc.Frontmatter.Type,
+                    title = okfDoc.Frontmatter.Title,
+                    description = okfDoc.Frontmatter.Description,
+                    status = okfDoc.Frontmatter.Status,
+                    contour = atlas.Contour is not null ? atlas.Contour.Value.WireValue : null,
+                    world = atlas.World is not null ? atlas.World.Value.DottedId : null,
+                    layer = atlas.Layer is not null ? atlas.Layer.Value.WireValue : null,
+                    trust = okfDoc.GetTrustTier().ToString(),
+                    epistemic_basis = atlas.Epistemic is not null ? atlas.Epistemic.Value.Basis.ToString() : null,
+                    tags = okfDoc.Frontmatter.Tags,
+                };
+            }
+        }
+        catch (Exception ex)
+        {
+            frontmatterError = ex.Message;
+        }
+
+        var graphSummary = TryBuildConceptGraphSummary(knowledgeDir, filePath);
+
         var blocks = SectionMarkup.EnumerateCompleteBlocks(full);
         if (blocks.Count > 0)
         {
@@ -223,14 +257,33 @@ public sealed partial class NotesStorage
                 mode = "outline",
                 file_path = filePath,
                 ok = true,
+                frontmatter = frontmatterSummary,
+                frontmatter_error = frontmatterError,
                 section_ids = sectionIds,
                 preferred,
                 sections,
                 has_section_markers = true,
+                graph = graphSummary,
             }, JsonOptions);
         }
 
-        var okfDoc = _conceptReader.Read(full);
+        if (okfDoc is null)
+        {
+            return JsonSerializer.Serialize(new
+            {
+                mode = "outline",
+                file_path = filePath,
+                ok = true,
+                frontmatter = (object?)null,
+                frontmatter_error = frontmatterError,
+                section_ids = Array.Empty<string>(),
+                preferred = (object?)null,
+                sections = Array.Empty<object>(),
+                has_section_markers = false,
+                graph = graphSummary,
+            }, JsonOptions);
+        }
+
         var outline = okfDoc.ExtractOutline();
         var headingSections = outline.Sections;
         var headingIds = headingSections.Select(h => h.Id).ToArray();
@@ -252,27 +305,18 @@ public sealed partial class NotesStorage
             };
         }).ToArray();
 
-        object? frontmatterSummary = okfDoc.Frontmatter is null
-            ? null
-            : new
-            {
-                type = okfDoc.Frontmatter.Type,
-                title = okfDoc.Frontmatter.Title,
-                description = okfDoc.Frontmatter.Description,
-                status = okfDoc.Frontmatter.Status,
-                tags = okfDoc.Frontmatter.Tags,
-            };
-
         return JsonSerializer.Serialize(new
         {
             mode = "outline",
             file_path = filePath,
             ok = true,
             frontmatter = frontmatterSummary,
+            frontmatter_error = frontmatterError,
             section_ids = headingIds,
             preferred = frontmatterSummary,
             sections = mdSections,
             has_section_markers = false,
+            graph = graphSummary,
         }, JsonOptions);
     }
 
@@ -296,7 +340,20 @@ public sealed partial class NotesStorage
     private static string[] SplitToLines(string text) =>
         text.Split(new[] { "\r\n", "\n", "\r" }, StringSplitOptions.None);
 
-    public string ListKnowledgeFiles(string? knowledgePath, string? subdir, string? knowledgeRootId = null)
+    public string ListKnowledgeFiles(string? knowledgePath, string? subdir, string? knowledgeRootId = null) =>
+        ListKnowledgeFiles(knowledgePath, subdir, knowledgeRootId, type: null, status: null, contour: null, world: null, layer: null, validate: false, limit: 200);
+
+    public string ListKnowledgeFiles(
+        string? knowledgePath,
+        string? subdir,
+        string? knowledgeRootId,
+        string? type = null,
+        string? status = null,
+        string? contour = null,
+        string? world = null,
+        string? layer = null,
+        bool validate = false,
+        int limit = 200)
     {
         var root = ResolveKnowledgeRoot(knowledgePath, knowledgeRootId);
         var knowledgeRoot = Path.Combine(root, KnowledgeDirName);
@@ -306,20 +363,18 @@ public sealed partial class NotesStorage
             : Path.Combine(knowledgeRoot, ValidateKnowledgeRelativePath(subdir.Trim().Replace('\\', '/')));
         if (!Directory.Exists(searchDir))
             return JsonSerializer.Serialize(new { path = searchDir, files = Array.Empty<object>(), total = 0 }, JsonOptions);
-        // subdir=. = knowledge-root hub files only (SHOWCASE.md, index-*.md) — not recursive worlds dump.
-        var option = hubOnly ? SearchOption.TopDirectoryOnly : SearchOption.AllDirectories;
-        var baseLen = knowledgeRoot.Length;
-        var files = Directory.GetFiles(searchDir, "*", option)
-            .Where(p => !p.Contains(RevisionsDirName, StringComparison.Ordinal))
-            .Select(p =>
-            {
-                var rel = p.Substring(baseLen).TrimStart(Path.DirectorySeparatorChar).Replace('\\', '/');
-                var info = new FileInfo(p);
-                return new { path = rel, size_bytes = info.Length, modified_utc = info.LastWriteTimeUtc.ToString("O") };
-            })
-            .OrderBy(x => x.path, StringComparer.Ordinal)
-            .ToArray();
-        return JsonSerializer.Serialize(new { path = searchDir, files, total = files.Length, hub = hubOnly }, JsonOptions);
+        return ListTypedKnowledgeFiles(
+            knowledgeRoot,
+            searchDir,
+            subdir,
+            hubOnly,
+            type,
+            status,
+            contour,
+            world,
+            layer,
+            validate,
+            limit);
     }
 
     /// <summary><c>subdir=.</c> = knowledge-root hub files only (no recursive dump).</summary>

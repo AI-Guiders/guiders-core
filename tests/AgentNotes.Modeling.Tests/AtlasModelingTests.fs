@@ -118,3 +118,63 @@ let ``OkfBundleGraph builds graph, finds k-hop slice, shortest path, cycles, and
     let mermaid = OkfBundleGraph.toMermaid slice
     Assert.Contains("flowchart LR", mermaid, StringComparison.Ordinal)
     Assert.Contains("MarkdownLink", mermaid, StringComparison.Ordinal)
+
+[<Fact>]
+let ``Idea implementations resolve as OKF §6 Uri references and queryConcepts filters typed nodes`` () =
+    let bundle =
+        BundleContent(
+            "mem://atlas",
+            [ BundleFile(
+                  "index.md",
+                  "---\nokf_version: \"0.3\"\ntitle: Atlas\n---\n")
+              BundleFile(
+                  "templates/meta/template-adr.md",
+                  "---\ntype: Template\ntitle: ADR v2\ncontour: o\nstatus: stable\n---\n")
+              BundleFile(
+                  "ideas/architecture/dod-unnumbered-decisions.md",
+                  """---
+type: Idea
+title: DOD without counters
+status: stable
+contour: o
+world: architecture
+layer: on-demand
+implementations:
+  - target: guiders
+    path: /templates/meta/template-adr.md
+  - target: mathics3
+    path: https://github.com/Mathics3/Mathics3-scanner/pull/186
+---
+
+# DOD
+""") ])
+
+    let graph = OkfBundleGraph.build ConceptFormatReader.Default bundle
+    let validation = OkfBundleGraph.validate graph
+    Assert.True validation.IsValid
+
+    let ideas =
+        OkfBundleGraph.queryConcepts
+            (Some ConceptKind.Idea)
+            (WorldRef.parse "architecture")
+            (Some Contour.Public)
+            (Some MemoryLayer.OnDemand)
+            (Some LifecycleStatus.Stable)
+            (Some "ideas")
+            graph
+
+    let idea = Assert.Single ideas
+    Assert.Equal("ideas/architecture/dod-unnumbered-decisions", idea.Id.Value)
+    Assert.Equal(2, idea.Atlas.Implementations.Length)
+
+    let outgoing, _ = OkfBundleGraph.conceptConnections idea.Id graph
+    Assert.Contains(
+        outgoing,
+        fun b ->
+            b.Edge.Kind = BundleEdgeKind.Implementation
+            && b.To = BundleNodeId.Concept "templates/meta/template-adr")
+    Assert.Contains(
+        outgoing,
+        fun b ->
+            b.Edge.Kind = BundleEdgeKind.Implementation
+            && b.To = BundleNodeId.External "https://github.com/Mathics3/Mathics3-scanner/pull/186")

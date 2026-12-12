@@ -34,7 +34,7 @@ public sealed partial class NotesStorage
         }
         catch (ArgumentException)
         {
-            // Canon cannot be resolved — no alias file (e.g. misconfigured env in edge cases).
+            // Knowledge root cannot be resolved — no alias file (e.g. misconfigured env in edge cases).
         }
         catch (IOException)
         {
@@ -196,7 +196,7 @@ public sealed partial class NotesStorage
 
     private static string? TryResolveScopeFromWorkspaceMap(string workspacePath, IReadOnlyDictionary<string, string> sections)
     {
-        // Machine-local map under canon is the single source of truth (KB ADR 026, M3).
+        // Machine-local map under knowledge root is the single source of truth (KB ADR 026, M3).
         // Legacy hot-section maps (workspace-scope-map-v1 / scope-map-v1) are no longer read.
         var fromFile = TryLoadWorkspaceScopeMapFromWorkLocal();
         var mapContent = fromFile;

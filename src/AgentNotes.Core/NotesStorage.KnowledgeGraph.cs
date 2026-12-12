@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Text.Json;
 using AIGuiders.Platform.Modeling.Graphs;
 using AgentNotes.Modeling;
+using Microsoft.FSharp.Core;
 using OpenKnowledgeFormat;
 
 namespace AgentNotes.Core;
@@ -356,7 +357,7 @@ public sealed partial class NotesStorage
             BundleNode.Concept c => new ProjectedNode(
                 id: id.AsDisplayString,
                 kind: "concept",
-                type: c.Item.Type,
+                type: c.Item.Kind.WireValue,
                 title: c.Item.Title,
                 contour: c.Item.Atlas.Contour is not null ? c.Item.Atlas.Contour.Value.WireValue : null,
                 status: c.Item.Status.ToString().ToLowerInvariant(),
@@ -365,4 +366,294 @@ public sealed partial class NotesStorage
             BundleNode.External => new ProjectedNode(id.AsDisplayString, "external", null, null, null, null, null),
             _ => new ProjectedNode(id.AsDisplayString, "missing", null, null, null, null, null)
         };
+
+    private static FSharpOption<string> ToNonEmptyOption(string? value) =>
+        string.IsNullOrWhiteSpace(value) ? FSharpOption<string>.None : FSharpOption<string>.Some(value.Trim());
+
+    private object BuildValidationPayload(
+        BundleContent bundle,
+        Graph<BundleNodeId, BundleNode, BundleEdge> graph,
+        int limit,
+        string? filterRelPath = null)
+    {
+        var okfResult = _bundleValidator.Validate(bundle);
+        var graphValidation = OkfBundleGraph.validate(graph);
+
+        var normFilter = string.IsNullOrWhiteSpace(filterRelPath)
+            ? null
+            : filterRelPath.Replace('\\', '/').TrimStart('/');
+        ConceptId? filterConcept = normFilter is not null && ConceptId.TryParse(normFilter, out var cid)
+            ? cid
+            : null;
+        var filterNodeId = filterConcept is not null ? BundleNodeId.NewConcept(filterConcept.Value.Value) : null;
+
+        var atlasAll = graph.Nodes.Values
+            .OfType<BundleNode.Concept>()
+            .Where(c => normFilter is null || string.Equals(c.Item.Id.ToRelativeFilePath(), normFilter, StringComparison.OrdinalIgnoreCase))
+            .SelectMany(c => AtlasValidation.validateContourLocation(c.Item.Id.ToRelativeFilePath(), c.Item.Atlas))
+            .ToArray();
+
+        var graphAll = graphValidation.Issues
+            .Where(i => filterNodeId is null
+                || (i.NodeId is not null && i.NodeId.Value.Equals(filterNodeId))
+                || (i.Edge is not null && (i.Edge.Value.From.Equals(filterNodeId) || i.Edge.Value.To.Equals(filterNodeId))))
+            .ToArray();
+
+        var okfFiltered = okfResult.Findings
+            .Where(f => normFilter is null || string.Equals(f.RelativePath.Replace('\\', '/').TrimStart('/'), normFilter, StringComparison.OrdinalIgnoreCase))
+            .OrderByDescending(f => f.Severity)
+            .ThenBy(f => f.Code, StringComparer.Ordinal)
+            .ThenBy(f => f.RelativePath, StringComparer.Ordinal)
+            .ToArray();
+
+        var okfErrors = okfFiltered.Count(f => f.Severity == ValidationSeverity.Error);
+        var okfWarnings = okfFiltered.Count(f => f.Severity == ValidationSeverity.Warning);
+
+        return new
+        {
+            ok = okfErrors == 0 && graphAll.Length == 0 && atlasAll.Length == 0,
+            okf_version = okfResult.OkfVersion,
+            conformant = okfErrors == 0,
+            graph_valid = graphAll.Length == 0,
+            okf_errors = okfErrors,
+            okf_warnings = okfWarnings,
+            graph_issue_count = graphAll.Length,
+            atlas_issue_count = atlasAll.Length,
+            graph_issues = graphAll.Take(limit).Select(i => new
+            {
+                code = i.Code,
+                message = i.Message,
+                node_id = i.NodeId is not null ? i.NodeId.Value.AsDisplayString : null,
+                from = i.Edge is not null ? i.Edge.Value.From.AsDisplayString : null,
+                to = i.Edge is not null ? i.Edge.Value.To.AsDisplayString : null,
+                edge_kind = i.Edge is not null ? i.Edge.Value.Edge.Kind.ToString() : null
+            }).ToArray(),
+            atlas_issues = atlasAll.Take(limit).Select(f => new
+            {
+                relative_path = f.RelativePath,
+                code = f.Code,
+                message = f.Message
+            }).ToArray(),
+            findings = okfFiltered.Take(limit).Select(f => new
+            {
+                relative_path = f.RelativePath,
+                line = f.Line,
+                severity = f.Severity.ToString().ToLowerInvariant(),
+                code = f.Code,
+                message = f.Message
+            }).ToArray()
+        };
+    }
+
+    internal string ListTypedKnowledgeFiles(
+        string knowledgeDir,
+        string searchDir,
+        string? subdir,
+        bool hubOnly,
+        string? type,
+        string? status,
+        string? contour,
+        string? world,
+        string? layer,
+        bool validate,
+        int limit)
+    {
+        var clampedLimit = Math.Clamp(limit, 1, 500);
+        var hasTypedFilters = !string.IsNullOrWhiteSpace(type)
+            || !string.IsNullOrWhiteSpace(status)
+            || !string.IsNullOrWhiteSpace(contour)
+            || !string.IsNullOrWhiteSpace(world)
+            || !string.IsNullOrWhiteSpace(layer);
+
+        var (entry, cacheState) = GetOrBuildKnowledgeGraph(knowledgeDir, refresh: false);
+        var graph = entry.Graph;
+
+        if (hasTypedFilters)
+        {
+            var kindOpt = string.IsNullOrWhiteSpace(type) ? FSharpOption<ConceptKind>.None : ConceptKindModule.parse(type);
+            var worldOpt = string.IsNullOrWhiteSpace(world) ? FSharpOption<WorldRef>.None : WorldRefModule.parse(world);
+            var contourOpt = string.IsNullOrWhiteSpace(contour) ? FSharpOption<Contour>.None : ContourModule.parse(contour);
+            var layerOpt = string.IsNullOrWhiteSpace(layer) ? FSharpOption<MemoryLayer>.None : MemoryLayerModule.parse(layer);
+            var statusOpt = FSharpOption<LifecycleStatus>.None;
+            if (!string.IsNullOrWhiteSpace(status))
+            {
+                if (!Enum.TryParse<LifecycleStatus>(status.Trim(), ignoreCase: true, out var parsedStatus))
+                    throw new ArgumentException($"Unsupported status '{status}'. Expected stable | draft | deprecated | unknown.");
+                statusOpt = FSharpOption<LifecycleStatus>.Some(parsedStatus);
+            }
+
+            var concepts = OkfBundleGraph.queryConcepts(
+                kindOpt,
+                worldOpt,
+                contourOpt,
+                layerOpt,
+                statusOpt,
+                ToNonEmptyOption(subdir),
+                graph);
+
+            var projected = concepts
+                .Take(clampedLimit)
+                .Select(c =>
+                {
+                    var nid = BundleNodeId.NewConcept(c.Id.Value);
+                    return new
+                    {
+                        id = c.Id.Value,
+                        path = c.Id.ToRelativeFilePath(),
+                        type = c.Kind.WireValue,
+                        title = c.Title,
+                        status = c.Status.ToString().ToLowerInvariant(),
+                        trust = c.Trust.ToString(),
+                        contour = c.Atlas.Contour is not null ? c.Atlas.Contour.Value.WireValue : null,
+                        world = c.Atlas.World is not null ? c.Atlas.World.Value.DottedId : null,
+                        layer = c.Atlas.Layer is not null ? c.Atlas.Layer.Value.WireValue : null,
+                        out_degree = Graph.outBindings(nid, graph).Length,
+                        in_degree = Graph.inBindings(nid, graph).Length
+                    };
+                })
+                .ToArray();
+
+            var validationObj = validate ? BuildValidationPayload(entry.Bundle, graph, clampedLimit) : null;
+            return JsonSerializer.Serialize(new
+            {
+                path = searchDir,
+                cache = cacheState,
+                typed = true,
+                total = concepts.Length,
+                returned = projected.Length,
+                hub = false,
+                files = projected,
+                validation = validationObj
+            }, JsonOptions);
+        }
+
+        var option = hubOnly ? SearchOption.TopDirectoryOnly : SearchOption.AllDirectories;
+        var baseLen = knowledgeDir.Length;
+        var files = Directory.GetFiles(searchDir, "*", option)
+            .Where(p => !p.Contains(RevisionsDirName, StringComparison.Ordinal))
+            .OrderBy(p => p, StringComparer.Ordinal)
+            .Select(p =>
+            {
+                var rel = p.Substring(baseLen).TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Replace('\\', '/');
+                var info = new FileInfo(p);
+                ConceptNodeData? conceptData = null;
+                if (rel.EndsWith(".md", StringComparison.OrdinalIgnoreCase)
+                    && ConceptId.TryParse(rel, out var cid))
+                {
+                    var nodeOpt = Graph.tryFindNode(BundleNodeId.NewConcept(cid.Value), graph);
+                    if (nodeOpt is not null && nodeOpt.Value is BundleNode.Concept c)
+                        conceptData = c.Item;
+                }
+
+                return new
+                {
+                    path = rel,
+                    size_bytes = info.Length,
+                    modified_utc = info.LastWriteTimeUtc.ToString("O"),
+                    id = conceptData?.Id.Value,
+                    type = conceptData?.Kind.WireValue,
+                    title = conceptData?.Title,
+                    status = conceptData is not null ? conceptData.Status.ToString().ToLowerInvariant() : null,
+                    contour = conceptData?.Atlas.Contour is not null ? conceptData.Atlas.Contour.Value.WireValue : null,
+                    world = conceptData?.Atlas.World is not null ? conceptData.Atlas.World.Value.DottedId : null,
+                    layer = conceptData?.Atlas.Layer is not null ? conceptData.Atlas.Layer.Value.WireValue : null
+                };
+            })
+            .ToArray();
+
+        var validationSummary = validate ? BuildValidationPayload(entry.Bundle, graph, clampedLimit) : null;
+        return JsonSerializer.Serialize(new
+        {
+            path = searchDir,
+            cache = cacheState,
+            files,
+            total = files.Length,
+            hub = hubOnly,
+            validation = validationSummary
+        }, JsonOptions);
+    }
+
+    internal object? TryBuildConceptGraphSummary(string knowledgeDir, string filePath)
+    {
+        if (!Directory.Exists(knowledgeDir))
+            return null;
+
+        var norm = filePath.Replace('\\', '/').TrimStart('/');
+        if (!ConceptId.TryParse(norm, out var cid))
+            return null;
+
+        var (entry, _) = GetOrBuildKnowledgeGraph(knowledgeDir, refresh: false);
+        var graph = entry.Graph;
+        var nid = BundleNodeId.NewConcept(cid.Value);
+        if (!Graph.containsNode(nid, graph))
+            return null;
+
+        var connections = OkfBundleGraph.conceptConnections(cid, graph);
+        var outgoing = connections.Item1
+            .Select(b =>
+            {
+                var targetOpt = Graph.tryFindNode(b.To, graph);
+                var targetConcept = targetOpt is not null && targetOpt.Value is BundleNode.Concept c ? c.Item : null;
+                return new
+                {
+                    to = b.To.AsDisplayString,
+                    kind = b.Edge.Kind.ToString(),
+                    field = b.Edge.FieldName?.Value,
+                    to_type = targetConcept?.Kind.WireValue,
+                    to_title = targetConcept?.Title
+                };
+            })
+            .ToArray();
+
+        var incoming = connections.Item2
+            .Select(b =>
+            {
+                var srcOpt = Graph.tryFindNode(b.From, graph);
+                var srcConcept = srcOpt is not null && srcOpt.Value is BundleNode.Concept c ? c.Item : null;
+                return new
+                {
+                    from = b.From.AsDisplayString,
+                    kind = b.Edge.Kind.ToString(),
+                    field = b.Edge.FieldName?.Value,
+                    from_type = srcConcept?.Kind.WireValue,
+                    from_title = srcConcept?.Title
+                };
+            })
+            .ToArray();
+
+        var validation = BuildValidationPayload(entry.Bundle, graph, 25, norm);
+        return new
+        {
+            concept_id = cid.Value,
+            outgoing,
+            incoming,
+            validation
+        };
+    }
+
+    public string ValidateKnowledgeFile(string? knowledgePath, string filePath, string? knowledgeRootId = null)
+    {
+        var root = ResolveKnowledgeRoot(knowledgePath, knowledgeRootId);
+        var knowledgeDir = Path.GetFullPath(Path.Combine(root, KnowledgeDirName));
+        if (!Directory.Exists(knowledgeDir))
+        {
+            return JsonSerializer.Serialize(new
+            {
+                ok = false,
+                file_path = filePath,
+                error = "knowledge_dir_not_found"
+            }, JsonOptions);
+        }
+
+        var (entry, cacheState) = GetOrBuildKnowledgeGraph(knowledgeDir, refresh: false);
+        var validation = BuildValidationPayload(entry.Bundle, entry.Graph, 50, filePath);
+        return JsonSerializer.Serialize(new
+        {
+            ok = true,
+            file_path = filePath,
+            status = "OK",
+            cache = cacheState,
+            validation
+        }, JsonOptions);
+    }
 }
