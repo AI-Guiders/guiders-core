@@ -135,10 +135,13 @@ let ``Idea implementations resolve as OKF §6 Uri references and queryConcepts f
                   """---
 type: Idea
 title: DOD without counters
+description: Address decisions by domain/object/decision instead of counters.
 status: stable
 contour: o
-world: architecture
 layer: on-demand
+scope: door-to-singularity
+idea:
+  domain: architecture
 implementations:
   - target: guiders
     path: /templates/meta/template-adr.md
@@ -154,17 +157,22 @@ implementations:
     Assert.True validation.IsValid
 
     let ideas =
-        OkfBundleGraph.queryConcepts
-            (Some ConceptKind.Idea)
-            (WorldRef.parse "architecture")
-            (Some Contour.Public)
-            (Some MemoryLayer.OnDemand)
-            (Some LifecycleStatus.Stable)
+        OkfBundleGraph.projectConcepts
+            [ GraphFacet.Kind ConceptKind.Idea
+              GraphFacet.Domain "architecture"
+              GraphFacet.Contour Contour.Public
+              GraphFacet.Layer MemoryLayer.OnDemand
+              GraphFacet.Scope(ScopeId "door-to-singularity")
+              GraphFacet.Status LifecycleStatus.Stable ]
+            (Some(BundleNodeId.Concept "templates/meta/template-adr"))
+            (Some BundleEdgeKind.Implementation)
             (Some "ideas")
+            (Some "counters")
             graph
 
     let idea = Assert.Single ideas
     Assert.Equal("ideas/architecture/dod-unnumbered-decisions", idea.Id.Value)
+    Assert.Equal(Some "architecture", idea.Atlas.Domain)
     Assert.Equal(2, idea.Atlas.Implementations.Length)
 
     let outgoing, _ = OkfBundleGraph.conceptConnections idea.Id graph

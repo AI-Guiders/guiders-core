@@ -4,6 +4,33 @@ open System
 open AIGuiders.Platform.Modeling.Graphs
 open OpenKnowledgeFormat
 
+/// <summary>Typed classification / domain hub node inside <see cref="OkfBundleGraph"/>.</summary>
+[<RequireQualifiedAccess>]
+type GraphFacet =
+    | Kind of ConceptKind
+    | Domain of string
+    | World of WorldRef
+    | Contour of Contour
+    | Layer of MemoryLayer
+    | Scope of ScopeId
+    | Project of string
+    | Status of LifecycleStatus
+    | Trust of TrustTier
+    | Epistemic of EpistemicBasis
+
+    member this.AsDisplayString =
+        match this with
+        | Kind k -> $"kind:{k.WireValue}"
+        | Domain d -> $"domain:{d}"
+        | World w -> $"world:{w.DottedId}"
+        | Contour c -> $"contour:{c.WireValue}"
+        | Layer l -> $"layer:{l.WireValue}"
+        | Scope s -> $"scope:{s.Value}"
+        | Project p -> $"project:{p}"
+        | Status st -> $"status:{st.ToString().ToLowerInvariant()}"
+        | Trust tr -> $"trust:{tr}"
+        | Epistemic eb -> $"epistemic:{eb.WireValue}"
+
 /// <summary>Typed vertex identifier in an OKF bundle graph.</summary>
 [<RequireQualifiedAccess>]
 type BundleNodeId =
@@ -11,6 +38,7 @@ type BundleNodeId =
     | Reserved of relativePath: string
     | External of uri: string
     | Missing of rawTarget: string
+    | Facet of GraphFacet
 
     member this.AsDisplayString =
         match this with
@@ -18,6 +46,7 @@ type BundleNodeId =
         | Reserved p -> p
         | External u -> u
         | Missing t -> $"missing:{t}"
+        | Facet f -> f.AsDisplayString
 
 /// <summary>Node kind for declarative sort-law checks.</summary>
 [<RequireQualifiedAccess>]
@@ -29,12 +58,14 @@ type BundleNodeSort =
     | ReservedFile
     | ExternalResource
     | MissingTarget
+    | TaxonomyHub
 
 /// <summary>Rich node payload for a resolved OKF concept inside the bundle graph.</summary>
 type ConceptNodeData =
     { Id: ConceptId
       Kind: ConceptKind
       Title: string
+      Description: string option
       Status: LifecycleStatus
       Trust: TrustTier
       Tags: string list
@@ -47,6 +78,7 @@ type BundleNode =
     | Reserved of relativePath: string
     | External of uri: string
     | Missing of rawTarget: string
+    | Facet of GraphFacet
 
 /// <summary>Semantic relationship kinds between OKF concepts and resources.</summary>
 [<RequireQualifiedAccess>]
@@ -63,6 +95,35 @@ type BundleEdgeKind =
     | DependsOn
     | RelatedWorld
     | Implementation
+    | HasFacet
+
+[<RequireQualifiedAccess>]
+module BundleEdgeKind =
+
+    let isFacetEdge (kind: BundleEdgeKind) =
+        match kind with
+        | BundleEdgeKind.HasFacet -> true
+        | _ -> false
+
+    let parse (raw: string | null) : BundleEdgeKind option =
+        if String.IsNullOrWhiteSpace raw then
+            None
+        else
+            match raw.Trim().ToLowerInvariant().Replace("-", "").Replace("_", "") with
+            | "markdownlink" | "link" -> Some BundleEdgeKind.MarkdownLink
+            | "autolink" -> Some BundleEdgeKind.AutoLink
+            | "footnotecitation" | "footnote" -> Some BundleEdgeKind.FootnoteCitation
+            | "sourceresource" | "source" | "sources" -> Some BundleEdgeKind.SourceResource
+            | "supersededby" -> Some BundleEdgeKind.SupersededBy
+            | "supersedes" -> Some BundleEdgeKind.Supersedes
+            | "computationref" | "computation" -> Some BundleEdgeKind.ComputationRef
+            | "executorref" | "executor" -> Some BundleEdgeKind.ExecutorRef
+            | "attesterref" | "attester" -> Some BundleEdgeKind.AttesterRef
+            | "dependson" | "depends" -> Some BundleEdgeKind.DependsOn
+            | "relatedworld" -> Some BundleEdgeKind.RelatedWorld
+            | "implementation" | "implementations" -> Some BundleEdgeKind.Implementation
+            | "hasfacet" | "facet" -> Some BundleEdgeKind.HasFacet
+            | _ -> None
 
 /// <summary>Typed directed edge inside an OKF bundle graph.</summary>
 type BundleEdge =
@@ -84,12 +145,14 @@ module OkfBundleGraph =
         | BundleNode.Reserved path -> BundleNodeId.Reserved path
         | BundleNode.External uri -> BundleNodeId.External uri
         | BundleNode.Missing target -> BundleNodeId.Missing target
+        | BundleNode.Facet facet -> BundleNodeId.Facet facet
 
     let private sortOf (node: BundleNode) : BundleNodeSort =
         match node with
         | BundleNode.Reserved _ -> BundleNodeSort.ReservedFile
         | BundleNode.External _ -> BundleNodeSort.ExternalResource
         | BundleNode.Missing _ -> BundleNodeSort.MissingTarget
+        | BundleNode.Facet _ -> BundleNodeSort.TaxonomyHub
         | BundleNode.Concept data ->
             match data.Atlas.Contour with
             | Some c when Contour.isPersonal c -> BundleNodeSort.PersonalConcept
@@ -127,6 +190,7 @@ module OkfBundleGraph =
                         { Id = ConceptId.FromRelativePath rel
                           Kind = ConceptKind.Custom "Concept"
                           Title = rel
+                          Description = None
                           Status = LifecycleStatus.Stable
                           Trust = TrustTier.Unverified
                           Tags = []
@@ -156,6 +220,7 @@ module OkfBundleGraph =
                     { Id = ConceptId.FromRelativePath rel
                       Kind = ConceptKind.Custom "Concept"
                       Title = rel
+                      Description = None
                       Status = LifecycleStatus.Stable
                       Trust = TrustTier.Unverified
                       Tags = []
@@ -198,6 +263,9 @@ module OkfBundleGraph =
                 let title =
                     if String.IsNullOrWhiteSpace fm.Title then id.Value
                     else fm.Title.Trim()
+                let description =
+                    if String.IsNullOrWhiteSpace fm.Description then None
+                    else Some(fm.Description.Trim())
                 let tags =
                     match fm.Tags with
                     | null -> []
@@ -206,17 +274,42 @@ module OkfBundleGraph =
                     { Id = id
                       Kind = conceptKind
                       Title = title
+                      Description = description
                       Status = doc.GetLifecycleStatus()
                       Trust = doc.GetTrustTier()
                       Tags = tags
                       Atlas = atlas })
 
+        let normWorld (w: WorldRef) : WorldRef =
+            { World = w.World.Trim().ToLowerInvariant()
+              Subworld = w.Subworld |> Option.map (fun s -> s.Trim().ToLowerInvariant()) }
+
+        let normKind (k: ConceptKind) : ConceptKind =
+            match k with
+            | ConceptKind.Custom s -> ConceptKind.Custom(s.Trim().ToLowerInvariant())
+            | other -> other
+
+        let facetEdge (fromId: BundleNodeId) (kind: BundleEdgeKind) (fieldName: string) (facet: GraphFacet) =
+            let node = BundleNode.Facet facet
+            node,
+            { From = fromId
+              To = BundleNodeId.Facet facet
+              Edge =
+                { Kind = kind
+                  FieldName = Some fieldName
+                  Line = None
+                  RawTarget = facet.AsDisplayString } }
+
         let edgePairs =
             parsedDocs
-            |> List.collect (fun (rel, id, doc, _) ->
+            |> List.collect (fun (rel, id, doc, fm) ->
                 let fromId = BundleNodeId.Concept id.Value
                 let links = doc.ExtractLinks()
                 let atlas = AtlasProfile.FromDocument doc
+                let conceptKind =
+                    ConceptKind.parse fm.Type
+                    |> Option.defaultValue (ConceptKind.Custom "Concept")
+                    |> normKind
 
                 let linkEdges =
                     links.Targets
@@ -268,7 +361,42 @@ module OkfBundleGraph =
                               RawTarget = rawTarget }
                         targetNode, { From = fromId; To = nodeIdOf targetNode; Edge = edge })
 
-                linkEdges @ supersedesEdges @ dependsEdges @ implementationEdges)
+                let facetEdges =
+                    [ yield facetEdge fromId BundleEdgeKind.HasFacet "type" (GraphFacet.Kind conceptKind)
+                      yield facetEdge fromId BundleEdgeKind.HasFacet "status" (GraphFacet.Status(doc.GetLifecycleStatus()))
+                      yield facetEdge fromId BundleEdgeKind.HasFacet "trust" (GraphFacet.Trust(doc.GetTrustTier()))
+                      match atlas.Domain with
+                      | Some d -> yield facetEdge fromId BundleEdgeKind.HasFacet "domain" (GraphFacet.Domain(d.Trim().ToLowerInvariant()))
+                      | None -> ()
+                      match atlas.World with
+                      | Some w ->
+                          let nw = normWorld w
+                          yield facetEdge fromId BundleEdgeKind.HasFacet "world" (GraphFacet.World nw)
+                          if nw.Subworld.IsSome then
+                              yield facetEdge fromId BundleEdgeKind.HasFacet "world" (GraphFacet.World { World = nw.World; Subworld = None })
+                      | None -> ()
+                      for rw in atlas.RelatedWorlds do
+                          let nrw = normWorld rw
+                          yield facetEdge fromId BundleEdgeKind.RelatedWorld "related_worlds" (GraphFacet.World nrw)
+                          if nrw.Subworld.IsSome then
+                              yield facetEdge fromId BundleEdgeKind.RelatedWorld "related_worlds" (GraphFacet.World { World = nrw.World; Subworld = None })
+                      match atlas.Contour with
+                      | Some c -> yield facetEdge fromId BundleEdgeKind.HasFacet "contour" (GraphFacet.Contour c)
+                      | None -> ()
+                      match atlas.Layer with
+                      | Some l -> yield facetEdge fromId BundleEdgeKind.HasFacet "layer" (GraphFacet.Layer l)
+                      | None -> ()
+                      match atlas.Scope with
+                      | Some s -> yield facetEdge fromId BundleEdgeKind.HasFacet "scope" (GraphFacet.Scope(ScopeId(s.Value.Trim().ToLowerInvariant())))
+                      | None -> ()
+                      match atlas.Project with
+                      | Some p -> yield facetEdge fromId BundleEdgeKind.HasFacet "project" (GraphFacet.Project(p.Trim().ToLowerInvariant()))
+                      | None -> ()
+                      match atlas.Epistemic with
+                      | Some ep -> yield facetEdge fromId BundleEdgeKind.HasFacet "epistemic" (GraphFacet.Epistemic ep.Basis)
+                      | None -> () ]
+
+                linkEdges @ supersedesEdges @ dependsEdges @ implementationEdges @ facetEdges)
 
         let stubTargets =
             edgePairs
@@ -313,76 +441,121 @@ module OkfBundleGraph =
                   checkContourBoundary ]
             graph
 
-    /// <summary>Extract the k-hop undirected neighborhood subgraph around a concept.</summary>
-    let sliceNeighborhood (maxHops: int) (conceptId: ConceptId) (graph: Graph<BundleNodeId, BundleNode, BundleEdge>) =
-        GraphTraversal.sliceNeighborhood maxHops [ BundleNodeId.Concept conceptId.Value ] graph
+    let private semanticGraph (graph: Graph<BundleNodeId, BundleNode, BundleEdge>) =
+        Graph.filterEdges (fun b -> not (BundleEdgeKind.isFacetEdge b.Edge.Kind)) graph
 
-    /// <summary>Find shortest directed path between two concepts inside the bundle graph.</summary>
+    /// <summary>Extract the k-hop undirected neighborhood subgraph around a concept (semantic edges only).</summary>
+    let sliceNeighborhood (maxHops: int) (conceptId: ConceptId) (graph: Graph<BundleNodeId, BundleNode, BundleEdge>) =
+        semanticGraph graph
+        |> GraphTraversal.sliceNeighborhood maxHops [ BundleNodeId.Concept conceptId.Value ]
+
+    /// <summary>Find shortest directed path between two concepts inside the bundle graph (semantic edges only).</summary>
     let shortestConceptPath (fromId: ConceptId) (toId: ConceptId) (graph: Graph<BundleNodeId, BundleNode, BundleEdge>) =
-        GraphTraversal.shortestPath
+        semanticGraph graph
+        |> GraphTraversal.shortestPath
             TraversalDirection.Forward
             (BundleNodeId.Concept fromId.Value)
             (BundleNodeId.Concept toId.Value)
-            graph
 
-    /// <summary>Incoming and outgoing edges for a concept node in the bundle graph.</summary>
+    /// <summary>Incoming and outgoing semantic edges for a concept node in the bundle graph.</summary>
     let conceptConnections (conceptId: ConceptId) (graph: Graph<BundleNodeId, BundleNode, BundleEdge>) =
         let nodeId = BundleNodeId.Concept conceptId.Value
-        let outgoing = Graph.outBindings nodeId graph |> List.ofSeq
-        let incoming = Graph.inBindings nodeId graph |> List.ofSeq
+        let outgoing =
+            Graph.outBindings nodeId graph
+            |> Seq.filter (fun b -> not (BundleEdgeKind.isFacetEdge b.Edge.Kind))
+            |> Seq.toList
+        let incoming =
+            Graph.inBindings nodeId graph
+            |> Seq.filter (fun b -> not (BundleEdgeKind.isFacetEdge b.Edge.Kind))
+            |> Seq.toList
         outgoing, incoming
 
-    /// <summary>Query typed concept nodes by optional structured fields (pure over the graph).</summary>
-    let queryConcepts
-        (kindFilter: ConceptKind option)
-        (worldFilter: WorldRef option)
-        (contourFilter: Contour option)
-        (layerFilter: MemoryLayer option)
-        (statusFilter: LifecycleStatus option)
-        (subdirFilter: string option)
+    let private normalizeFacet (facet: GraphFacet) : GraphFacet =
+        match facet with
+        | GraphFacet.Kind (ConceptKind.Custom s) -> GraphFacet.Kind(ConceptKind.Custom(s.Trim().ToLowerInvariant()))
+        | GraphFacet.Domain d -> GraphFacet.Domain(d.Trim().ToLowerInvariant())
+        | GraphFacet.World w ->
+            GraphFacet.World
+                { World = w.World.Trim().ToLowerInvariant()
+                  Subworld = w.Subworld |> Option.map (fun s -> s.Trim().ToLowerInvariant()) }
+        | GraphFacet.Scope s -> GraphFacet.Scope(ScopeId(s.Value.Trim().ToLowerInvariant()))
+        | GraphFacet.Project p -> GraphFacet.Project(p.Trim().ToLowerInvariant())
+        | other -> other
+
+    /// <summary>
+    /// Project concept nodes by intersecting graph adjacency sets for facets, connected concepts, and edge kinds.
+    /// </summary>
+    let projectConcepts
+        (facets: GraphFacet list)
+        (connectedTo: BundleNodeId option)
+        (edgeKind: BundleEdgeKind option)
+        (subdir: string option)
+        (textQuery: string option)
         (graph: Graph<BundleNodeId, BundleNode, BundleEdge>)
         : ConceptNodeData list =
+        let facetSets =
+            facets
+            |> List.map (fun f ->
+                Graph.inNeighbors (BundleNodeId.Facet(normalizeFacet f)) graph
+                |> Set.ofList)
+
+        let connectedSets =
+            match connectedTo with
+            | None -> []
+            | Some targetId ->
+                [ (Graph.outNeighbors targetId graph @ Graph.inNeighbors targetId graph)
+                  |> Set.ofList ]
+
+        let edgeKindSets =
+            match edgeKind with
+            | None -> []
+            | Some ek ->
+                let matchingEndpoints =
+                    graph.Bindings
+                    |> Seq.filter (fun b -> b.Edge.Kind = ek)
+                    |> Seq.collect (fun b -> [ b.From; b.To ])
+                    |> Set.ofSeq
+                [ matchingEndpoints ]
+
+        let constraintSets = facetSets @ connectedSets @ edgeKindSets
+
+        let candidateIds : BundleNodeId seq =
+            if List.isEmpty constraintSets then
+                graph.Nodes.Keys :> BundleNodeId seq
+            else
+                Set.intersectMany constraintSets :> BundleNodeId seq
+
         let subWant =
-            subdirFilter
+            subdir
             |> Option.map (fun s -> s.Trim().Replace('\\', '/').Trim('/'))
             |> Option.filter (fun s -> s.Length > 0 && s <> ".")
 
-        graph.Nodes.Values
-        |> Seq.choose (function
-            | BundleNode.Concept c -> Some c
+        let textWant =
+            textQuery
+            |> Option.map (fun s -> s.Trim())
+            |> Option.filter (fun s -> s.Length > 0)
+
+        candidateIds
+        |> Seq.choose (fun id ->
+            match Graph.tryFindNode id graph with
+            | Some(BundleNode.Concept c) -> Some c
             | _ -> None)
         |> Seq.filter (fun c ->
-            let okKind =
-                match kindFilter with
-                | None -> true
-                | Some k -> ConceptKind.equals k c.Kind
-            let okWorld =
-                match worldFilter with
-                | None -> true
-                | Some qw ->
-                    match c.Atlas.World with
-                    | Some tw -> WorldRef.matches qw tw
-                    | None -> false
-            let okContour =
-                match contourFilter with
-                | None -> true
-                | Some cf -> c.Atlas.Contour = Some cf
-            let okLayer =
-                match layerFilter with
-                | None -> true
-                | Some lf -> c.Atlas.Layer = Some lf
-            let okStatus =
-                match statusFilter with
-                | None -> true
-                | Some st -> c.Status = st
             let okSubdir =
                 match subWant with
                 | None -> true
                 | Some dir ->
                     c.Id.Value.Equals(dir, StringComparison.OrdinalIgnoreCase)
                     || c.Id.Value.StartsWith($"{dir}/", StringComparison.OrdinalIgnoreCase)
-            okKind && okWorld && okContour && okLayer && okStatus && okSubdir)
-        |> Seq.sortBy (fun c -> c.Id.Value)
+            let okText =
+                match textWant with
+                | None -> true
+                | Some q ->
+                    c.Id.Value.Contains(q, StringComparison.OrdinalIgnoreCase)
+                    || c.Title.Contains(q, StringComparison.OrdinalIgnoreCase)
+                    || (c.Description |> Option.exists (fun d -> d.Contains(q, StringComparison.OrdinalIgnoreCase)))
+            okSubdir && okText)
+        |> Seq.sortBy (fun c -> c.Status, c.Id.Value)
         |> Seq.toList
 
     /// <summary>Render a subgraph or full bundle graph to deterministic Mermaid syntax.</summary>

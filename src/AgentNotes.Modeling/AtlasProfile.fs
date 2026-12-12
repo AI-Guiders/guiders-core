@@ -21,6 +21,9 @@ type AtlasProfileDto() =
     member val World: string | null = null with get, set
     member val Subworld: string | null = null with get, set
     member val RelatedWorlds: obj | null = null with get, set
+    member val Domain: string | null = null with get, set
+    member val Dod: obj | null = null with get, set
+    member val Idea: obj | null = null with get, set
     member val Language: string | null = null with get, set
     member val Epistemic: obj | null = null with get, set
     member val Sections: obj | null = null with get, set
@@ -123,6 +126,28 @@ type EpistemicBasis =
     | Hypothesis
     | Synthesis
     | Custom of string
+
+    member this.WireValue =
+        match this with
+        | Fact -> "fact"
+        | Inference -> "inference"
+        | Hypothesis -> "hypothesis"
+        | Synthesis -> "synthesis"
+        | Custom other -> other
+
+[<RequireQualifiedAccess>]
+module EpistemicBasis =
+
+    let parse (raw: string | null) : EpistemicBasis option =
+        if String.IsNullOrWhiteSpace raw then
+            None
+        else
+            match raw.Trim().ToLowerInvariant() with
+            | "fact" | "факт" -> Some EpistemicBasis.Fact
+            | "inference" -> Some EpistemicBasis.Inference
+            | "hypothesis" -> Some EpistemicBasis.Hypothesis
+            | "synthesis" -> Some EpistemicBasis.Synthesis
+            | other -> Some(EpistemicBasis.Custom other)
 
 /// <summary>Confidence level of an epistemic claim.</summary>
 [<RequireQualifiedAccess>]
@@ -312,12 +337,18 @@ module private AtlasProfileParser =
         | _ -> []
 
     let parseBasis (raw: string) : EpistemicBasis =
-        match raw.Trim().ToLowerInvariant() with
-        | "fact" | "факт" -> EpistemicBasis.Fact
-        | "inference" -> EpistemicBasis.Inference
-        | "hypothesis" -> EpistemicBasis.Hypothesis
-        | "synthesis" -> EpistemicBasis.Synthesis
-        | other -> EpistemicBasis.Custom other
+        EpistemicBasis.parse raw |> Option.defaultValue(EpistemicBasis.Custom raw)
+
+    let resolveDomain (dto: AtlasProfileDto) : string option =
+        nonEmpty dto.Domain
+        |> Option.orElseWith (fun () ->
+            asStringMap dto.Idea
+            |> Map.tryFind "domain"
+            |> Option.bind (fun v -> nonEmpty (string v)))
+        |> Option.orElseWith (fun () ->
+            asStringMap dto.Dod
+            |> Map.tryFind "domain"
+            |> Option.bind (fun v -> nonEmpty (string v)))
 
     let parseConfidence (raw: string) : ConfidenceLevel =
         match raw.Trim().ToLowerInvariant() with
@@ -381,6 +412,7 @@ type AtlasProfile =
       Layer: MemoryLayer option
       World: WorldRef option
       RelatedWorlds: WorldRef list
+      Domain: string option
       Language: string option
       Epistemic: EpistemicClaim option
       Sections: SectionId list
@@ -413,6 +445,7 @@ type AtlasProfile =
           Layer = None
           World = None
           RelatedWorlds = []
+          Domain = None
           Language = None
           Epistemic = None
           Sections = []
@@ -442,6 +475,7 @@ type AtlasProfile =
               Layer = MemoryLayer.parse dto.Layer
               World = world
               RelatedWorlds = AtlasProfileParser.asStringList dto.RelatedWorlds |> List.choose WorldRef.parse
+              Domain = AtlasProfileParser.resolveDomain dto
               Language = AtlasProfileParser.nonEmpty dto.Language
               Epistemic = AtlasProfileParser.parseEpistemic dto.Epistemic
               Sections = AtlasProfileParser.asStringList dto.Sections |> List.map SectionId

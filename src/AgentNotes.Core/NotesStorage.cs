@@ -158,13 +158,47 @@ public sealed partial class NotesStorage
         return Path.Combine(root, KnowledgeDirName, relative);
     }
 
-    public string ReadKnowledgeFile(string? knowledgePath, string filePath, int? firstLine1Based = null, int? maxLineCount = null, string? knowledgeRootId = null)
+    public string ReadKnowledgeFile(
+        string? knowledgePath,
+        string filePath,
+        int? firstLine1Based = null,
+        int? maxLineCount = null,
+        string? knowledgeRootId = null,
+        string? section = null)
     {
         var fullPath = GetKnowledgeFilePath(knowledgePath, filePath, knowledgeRootId);
         if (!File.Exists(fullPath)) return "";
         var full = File.ReadAllText(fullPath, Encoding.UTF8);
+
+        if (!string.IsNullOrWhiteSpace(section))
+            return ReadKnowledgeSection(filePath, full, section.Trim());
+
         if (firstLine1Based is null && maxLineCount is null) return full;
         return SliceTextByLines(full, firstLine1Based ?? 1, maxLineCount);
+    }
+
+    private string ReadKnowledgeSection(string filePath, string full, string sectionKey)
+    {
+        var blocks = SectionMarkup.EnumerateCompleteBlocks(full);
+        if (blocks.Count > 0)
+        {
+            var hit = blocks.FirstOrDefault(b => string.Equals(b.Id, sectionKey, StringComparison.OrdinalIgnoreCase));
+            if (hit is not null)
+                return hit.Content;
+        }
+
+        var doc = _conceptReader.Read(full);
+        var outline = doc.ExtractOutline();
+        var heading = outline.Sections.FirstOrDefault(h =>
+            string.Equals(h.Id, sectionKey, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(h.Title, sectionKey, StringComparison.OrdinalIgnoreCase));
+        if (heading is not null)
+            return SliceTextByLines(full, heading.StartLine1Based, heading.EndLine1Based - heading.StartLine1Based + 1);
+
+        var available = blocks.Count > 0
+            ? blocks.Select(b => b.Id).Distinct(StringComparer.Ordinal)
+            : outline.Sections.Select(h => h.Id);
+        throw new ArgumentException($"Section '{sectionKey}' not found in '{filePath}'. Available: {string.Join(", ", available)}");
     }
 
     /// <summary>
@@ -341,18 +375,46 @@ public sealed partial class NotesStorage
         text.Split(new[] { "\r\n", "\n", "\r" }, StringSplitOptions.None);
 
     public string ListKnowledgeFiles(string? knowledgePath, string? subdir, string? knowledgeRootId = null) =>
-        ListKnowledgeFiles(knowledgePath, subdir, knowledgeRootId, type: null, status: null, contour: null, world: null, layer: null, validate: false, limit: 200);
+        ListKnowledgeFiles(
+            knowledgePath,
+            subdir,
+            knowledgeRootId,
+            type: null,
+            domain: null,
+            world: null,
+            contour: null,
+            layer: null,
+            scope: null,
+            project: null,
+            status: null,
+            trust: null,
+            epistemic: null,
+            edgeKind: null,
+            connectedTo: null,
+            query: null,
+            validate: false,
+            includeWarnings: false,
+            limit: 200);
 
     public string ListKnowledgeFiles(
         string? knowledgePath,
         string? subdir,
         string? knowledgeRootId,
         string? type = null,
-        string? status = null,
-        string? contour = null,
+        string? domain = null,
         string? world = null,
+        string? contour = null,
         string? layer = null,
+        string? scope = null,
+        string? project = null,
+        string? status = null,
+        string? trust = null,
+        string? epistemic = null,
+        string? edgeKind = null,
+        string? connectedTo = null,
+        string? query = null,
         bool validate = false,
+        bool includeWarnings = false,
         int limit = 200)
     {
         var root = ResolveKnowledgeRoot(knowledgePath, knowledgeRootId);
@@ -369,11 +431,20 @@ public sealed partial class NotesStorage
             subdir,
             hubOnly,
             type,
-            status,
-            contour,
+            domain,
             world,
+            contour,
             layer,
+            scope,
+            project,
+            status,
+            trust,
+            epistemic,
+            edgeKind,
+            connectedTo,
+            query,
             validate,
+            includeWarnings,
             limit);
     }
 
