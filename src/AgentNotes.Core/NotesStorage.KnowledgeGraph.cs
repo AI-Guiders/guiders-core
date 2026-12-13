@@ -880,6 +880,7 @@ public sealed partial class NotesStorage
                         scope = c.Atlas.Scope is not null ? c.Atlas.Scope.Value.Value : null,
                         project = c.Atlas.Project?.Value,
                         epistemic = c.Atlas.Epistemic is not null ? c.Atlas.Epistemic.Value.Basis.WireValue : null,
+                        tags = c.Tags,
                         fields = includeFields && c.Extensions is not null
                             ? c.Extensions.ToDictionary(kv => kv.Key, kv => NormalizeYamlForJson(kv.Value), StringComparer.Ordinal)
                             : null,
@@ -977,6 +978,7 @@ public sealed partial class NotesStorage
                 return new
                 {
                     to = b.To.AsDisplayString,
+                    to_kind = NodeKindOf(b.To),
                     kind = b.Edge.Kind.ToString(),
                     field = b.Edge.FieldName?.Value,
                     to_type = targetConcept?.Kind.WireValue,
@@ -993,6 +995,7 @@ public sealed partial class NotesStorage
                 return new
                 {
                     from = b.From.AsDisplayString,
+                    from_kind = NodeKindOf(b.From),
                     kind = b.Edge.Kind.ToString(),
                     field = b.Edge.FieldName?.Value,
                     from_type = srcConcept?.Kind.WireValue,
@@ -1010,6 +1013,16 @@ public sealed partial class NotesStorage
             validation
         };
     }
+
+    private static string NodeKindOf(BundleNodeId id) => id switch
+    {
+        BundleNodeId.Concept => "concept",
+        BundleNodeId.Reserved => "reserved",
+        BundleNodeId.External => "external",
+        BundleNodeId.Missing => "missing",
+        BundleNodeId.Facet => "facet",
+        _ => "concept"
+    };
 
     public string ValidateKnowledgeFile(string? knowledgePath, string filePath, string? knowledgeRootId = null)
     {
