@@ -95,6 +95,7 @@ public sealed class ToolHandlers
             "delete_knowledge_file" => DeleteKnowledgeFile(args),
             "read_knowledge_file" => ReadKnowledgeFile(args),
             "list_knowledge_files" => ListKnowledgeFiles(args),
+            "knowledge_tags" => KnowledgeTags(args),
             "recall_knowledge" => RecallKnowledge(args),
             "get_definition" => GetDefinition(args),
             "list_pack" => ListPack(args),
@@ -488,6 +489,37 @@ public sealed class ToolHandlers
             primaryProjectId,
             scopeOnly,
             workspacePath);
+    }
+
+    private string KnowledgeTags(IReadOnlyDictionary<string, JsonElement> args)
+    {
+        var knowledgePath = ToolArgs.OptionalKnowledgePath(args);
+        var knowledgeRootId = ToolArgs.OptionalKnowledgeRootId(args);
+        var subdir = ToolArgs.OptionalString(args, "subdir");
+        var tag = ToolArgs.OptionalString(args, "tag");
+        var query = ToolArgs.OptionalString(args, "query");
+        var mode = ToolArgs.OptionalString(args, "mode");
+        var limit = ToolArgs.GetIntOrDefault(args, "limit", 50, 1, 500);
+        var ssotOnly = ToolArgs.GetBoolOrDefault(args, "ssot_only", false);
+        var includeRelated = ToolArgs.GetBoolOrDefault(args, "include_related", true);
+        var refresh = ToolArgs.GetBoolOrDefault(args, "refresh", false);
+        var activeScope = ToolArgs.OptionalString(args, "active_scope");
+        var primaryProjectId = ToolArgs.OptionalString(args, "primary_project_id");
+        var scopeOnly = ToolArgs.GetBoolOrDefault(args, "scope_only", false);
+        return _storage.QueryKnowledgeTags(
+            knowledgePath,
+            tag,
+            subdir,
+            knowledgeRootId,
+            limit,
+            mode,
+            query,
+            ssotOnly,
+            includeRelated,
+            refresh,
+            activeScope,
+            primaryProjectId,
+            scopeOnly);
     }
 
     private string GetDefinition(IReadOnlyDictionary<string, JsonElement> args)
