@@ -186,3 +186,48 @@ implementations:
         fun b ->
             b.Edge.Kind = BundleEdgeKind.Implementation
             && b.To = BundleNodeId.External "https://github.com/Mathics3/Mathics3-scanner/pull/186")
+
+[<Fact>]
+let ``OkfBundleGraph extracts generic Extension links, parent hierarchy edges, cycles, and arbitrary Field facets`` () =
+    let bundle =
+        BundleContent(
+            "mem://atlas",
+            [ BundleFile(
+                  "index.md",
+                  "---\nokf_version: \"0.3\"\ntitle: Atlas\n---\n")
+              BundleFile(
+                  "work/projects/org/root-proj/README.md",
+                  "---\ntype: Project\ntitle: Root Project\nstatus: stable\nstate: active\nproject: root-proj\nscope: org\nlinks:\n  child: work/projects/org/root-proj/child-proj/README.md\n---\n")
+              BundleFile(
+                  "work/projects/org/root-proj/child-proj/README.md",
+                  "---\ntype: Project\ntitle: Child Project\nstatus: stable\nstate: active\nproject: child-proj\nparent: root-proj\nscope: org\n---\n") ])
+
+    let graph = OkfBundleGraph.build ConceptFormatReader.Default bundle
+    let validation = OkfBundleGraph.validate graph
+    Assert.True validation.IsValid
+
+    let rootOut, rootIn = OkfBundleGraph.conceptConnections (ConceptId.Parse "work/projects/org/root-proj/README") graph
+    Assert.Contains(rootOut, fun b -> b.Edge.FieldName = Some "links.child" && b.To = BundleNodeId.Concept "work/projects/org/root-proj/child-proj/README")
+    Assert.Contains(rootIn, fun b -> b.Edge.Kind = BundleEdgeKind.Parent && b.From = BundleNodeId.Concept "work/projects/org/root-proj/child-proj/README")
+
+    let activeChildren =
+        OkfBundleGraph.projectConcepts
+            [ GraphFacet.Field("state", "active")
+              GraphFacet.Field("parent", "root-proj") ]
+            None
+            None
+            None
+            None
+            graph
+    let child = Assert.Single activeChildren
+    Assert.Equal("work/projects/org/root-proj/child-proj/README", child.Id.Value)
+
+    let cyclicBundle =
+        BundleContent(
+            "mem://cycle",
+            [ BundleFile("index.md", "---\nokf_version: \"0.3\"\ntitle: Atlas\n---\n")
+              BundleFile("a.md", "---\ntype: CustomNode\ntitle: A\ncustomnode: a\nparent: b\n---\n")
+              BundleFile("b.md", "---\ntype: CustomNode\ntitle: B\ncustomnode: b\nparent: a\n---\n") ])
+    let cyclicValidation = OkfBundleGraph.build ConceptFormatReader.Default cyclicBundle |> OkfBundleGraph.validate
+    Assert.False cyclicValidation.IsValid
+    Assert.Contains(cyclicValidation.Issues, fun i -> i.Code = "OKFG002")

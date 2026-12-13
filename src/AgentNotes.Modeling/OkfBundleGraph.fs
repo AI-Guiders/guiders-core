@@ -1,6 +1,8 @@
 namespace AgentNotes.Modeling
 
 open System
+open System.Collections
+open System.Collections.Generic
 open AIGuiders.Platform.Modeling.Graphs
 open OpenKnowledgeFormat
 
@@ -14,6 +16,7 @@ type GraphFacet =
     | Layer of MemoryLayer
     | Scope of ScopeId
     | Project of string
+    | Field of key: string * value: string
     | Status of LifecycleStatus
     | Trust of TrustTier
     | Epistemic of EpistemicBasis
@@ -27,6 +30,7 @@ type GraphFacet =
         | Layer l -> $"layer:{l.WireValue}"
         | Scope s -> $"scope:{s.Value}"
         | Project p -> $"project:{p}"
+        | Field(k, v) -> $"field:{k}={v}"
         | Status st -> $"status:{st.ToString().ToLowerInvariant()}"
         | Trust tr -> $"trust:{tr}"
         | Epistemic eb -> $"epistemic:{eb.WireValue}"
@@ -69,7 +73,8 @@ type ConceptNodeData =
       Status: LifecycleStatus
       Trust: TrustTier
       Tags: string list
-      Atlas: AtlasProfile }
+      Atlas: AtlasProfile
+      Extensions: IReadOnlyDictionary<string, obj | null> | null }
 
 /// <summary>Typed vertex payload in an OKF bundle graph.</summary>
 [<RequireQualifiedAccess>]
@@ -95,6 +100,7 @@ type BundleEdgeKind =
     | DependsOn
     | RelatedWorld
     | Implementation
+    | Parent
     | HasFacet
 
 [<RequireQualifiedAccess>]
@@ -122,6 +128,7 @@ module BundleEdgeKind =
             | "dependson" | "depends" -> Some BundleEdgeKind.DependsOn
             | "relatedworld" -> Some BundleEdgeKind.RelatedWorld
             | "implementation" | "implementations" -> Some BundleEdgeKind.Implementation
+            | "parent" -> Some BundleEdgeKind.Parent
             | "hasfacet" | "facet" -> Some BundleEdgeKind.HasFacet
             | _ -> None
 
@@ -194,7 +201,8 @@ module OkfBundleGraph =
                           Status = LifecycleStatus.Stable
                           Trust = TrustTier.Unverified
                           Tags = []
-                          Atlas = AtlasProfile.Empty }
+                          Atlas = AtlasProfile.Empty
+                          Extensions = null }
             else
                 BundleNode.Reserved rel
         | _ ->
@@ -224,9 +232,53 @@ module OkfBundleGraph =
                       Status = LifecycleStatus.Stable
                       Trust = TrustTier.Unverified
                       Tags = []
-                      Atlas = AtlasProfile.Empty }
+                      Atlas = AtlasProfile.Empty
+                      Extensions = null }
             | None -> BundleNode.Missing trimmed
         | resolved -> resolved
+
+    let private tryExtractScalarExtension (ext: IReadOnlyDictionary<string, obj | null> | null) (key: string) : string option =
+        if isNull ext then None
+        else
+            match ext.TryGetValue(key) with
+            | true, (:? string as s) when not (String.IsNullOrWhiteSpace s) -> Some(s.Trim())
+            | _ -> None
+
+    let rec private collectExtensionStrings (prefix: string) (value: obj | null) : (string * string) list =
+        match value with
+        | null -> []
+        | :? string as s ->
+            if String.IsNullOrWhiteSpace s then [] else [ prefix, s.Trim() ]
+        | :? IDictionary as dict ->
+            [ for entryObj in dict do
+                  let entry = entryObj :?> DictionaryEntry
+                  if not (isNull entry.Key) && not (isNull entry.Value) then
+                      let k = (string entry.Key).Trim().ToLowerInvariant()
+                      if k.Length > 0 then
+                          let nextPrefix = if prefix.Length = 0 then k else $"{prefix}.{k}"
+                          yield! collectExtensionStrings nextPrefix entry.Value ]
+        | :? IEnumerable as seqObj ->
+            [ for item in seqObj do
+                  if not (isNull item) then
+                      yield! collectExtensionStrings prefix item ]
+        | other ->
+            let s = string other
+            if String.IsNullOrWhiteSpace s then [] else [ prefix, s.Trim() ]
+
+    let private isReferenceLikeTarget (raw: string) : bool =
+        let t = raw.Trim()
+        if t.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+           || t.StartsWith("https://", StringComparison.OrdinalIgnoreCase) then
+            true
+        else
+            let withoutFragment =
+                match t.IndexOf('#') with
+                | idx when idx >= 0 -> t.Substring(0, idx)
+                | _ -> t
+            withoutFragment.EndsWith(".md", StringComparison.OrdinalIgnoreCase)
+
+    let private skippedExtensionLinkPrefixes =
+        Set.ofList [ "supersedes"; "superseded_by"; "depends_on"; "implementations"; "related_worlds" ]
 
     /// <summary>
     /// Build an indexed directed multigraph from an in-memory <see cref="BundleContent"/>
@@ -253,9 +305,9 @@ module OkfBundleGraph =
                     with _ -> None)
             |> Seq.toList
 
-        let conceptNodes =
+        let parsedConceptPairs =
             parsedDocs
-            |> List.map (fun (_, id, doc, fm) ->
+            |> List.map (fun (rel, id, doc, fm) ->
                 let atlas = AtlasProfile.FromDocument doc
                 let conceptKind =
                     ConceptKind.parse fm.Type
@@ -270,7 +322,7 @@ module OkfBundleGraph =
                     match fm.Tags with
                     | null -> []
                     | t -> Seq.toList t
-                BundleNode.Concept
+                let data =
                     { Id = id
                       Kind = conceptKind
                       Title = title
@@ -278,7 +330,25 @@ module OkfBundleGraph =
                       Status = doc.GetLifecycleStatus()
                       Trust = doc.GetTrustTier()
                       Tags = tags
-                      Atlas = atlas })
+                      Atlas = atlas
+                      Extensions = fm.Extensions }
+                rel, doc, fm, data)
+
+        let conceptNodes = parsedConceptPairs |> List.map (fun (_, _, _, data) -> BundleNode.Concept data)
+
+        // Generic self-describing index: (type_lower, key_value_lower) -> ConceptNodeData
+        // Matches e.g. type: Project + project: foo, or type: World + world: bar, without hardcoding type names.
+        let typeKeyIndex =
+            parsedConceptPairs
+            |> List.choose (fun (_, _, fm, data) ->
+                let typeKey = (if isNull fm.Type then "" else fm.Type).Trim().ToLowerInvariant()
+                if typeKey.Length = 0 then None
+                else
+                    tryExtractScalarExtension fm.Extensions typeKey
+                    |> Option.map (fun valStr -> (typeKey, valStr.ToLowerInvariant()), data))
+            |> List.fold
+                (fun acc (k, v) -> if Map.containsKey k acc then acc else Map.add k v acc)
+                Map.empty
 
         let normWorld (w: WorldRef) : WorldRef =
             { World = w.World.Trim().ToLowerInvariant()
@@ -301,15 +371,14 @@ module OkfBundleGraph =
                   RawTarget = facet.AsDisplayString } }
 
         let edgePairs =
-            parsedDocs
-            |> List.collect (fun (rel, id, doc, fm) ->
+            parsedConceptPairs
+            |> List.collect (fun (rel, doc, fm, data) ->
+                let id = data.Id
                 let fromId = BundleNodeId.Concept id.Value
                 let links = doc.ExtractLinks()
-                let atlas = AtlasProfile.FromDocument doc
-                let conceptKind =
-                    ConceptKind.parse fm.Type
-                    |> Option.defaultValue (ConceptKind.Custom "Concept")
-                    |> normKind
+                let atlas = data.Atlas
+                let conceptKind = data.Kind |> normKind
+                let typeKey = (if isNull fm.Type then "" else fm.Type).Trim().ToLowerInvariant()
 
                 let linkEdges =
                     links.Targets
@@ -324,6 +393,45 @@ module OkfBundleGraph =
                               RawTarget = target.Target }
                         targetNode, { From = fromId; To = toId; Edge = edge })
                     |> Seq.toList
+
+                let extEntries =
+                    if isNull fm.Extensions then []
+                    else
+                        [ for kv in fm.Extensions do
+                              yield! collectExtensionStrings (kv.Key.Trim().ToLowerInvariant()) kv.Value ]
+
+                let extLinkEdges =
+                    extEntries
+                    |> List.choose (fun (keyPath, valStr) ->
+                        let rootKey = keyPath.Split('.').[0]
+                        if Set.contains rootKey skippedExtensionLinkPrefixes then
+                            None
+                        elif isReferenceLikeTarget valStr then
+                            let targetNode = resolveTargetNode bundle rel valStr true
+                            let edge =
+                                { Kind = BundleEdgeKind.MarkdownLink
+                                  FieldName = Some keyPath
+                                  Line = None
+                                  RawTarget = valStr }
+                            Some(targetNode, { From = fromId; To = nodeIdOf targetNode; Edge = edge })
+                        else
+                            None)
+
+                let parentEdges =
+                    match tryExtractScalarExtension fm.Extensions "parent" with
+                    | Some parentVal ->
+                        let targetNode =
+                            match Map.tryFind (typeKey, parentVal.ToLowerInvariant()) typeKeyIndex with
+                            | Some parentData -> BundleNode.Concept parentData
+                            | None when isReferenceLikeTarget parentVal -> resolveTargetNode bundle rel parentVal true
+                            | None -> resolveConceptRefNode bundle rel parentVal
+                        let edge =
+                            { Kind = BundleEdgeKind.Parent
+                              FieldName = Some "parent"
+                              Line = None
+                              RawTarget = parentVal }
+                        [ targetNode, { From = fromId; To = nodeIdOf targetNode; Edge = edge } ]
+                    | None -> []
 
                 let supersedesEdges =
                     atlas.Supersedes
@@ -361,10 +469,16 @@ module OkfBundleGraph =
                               RawTarget = rawTarget }
                         targetNode, { From = fromId; To = nodeIdOf targetNode; Edge = edge })
 
+                let extFieldFacetEdges =
+                    extEntries
+                    |> List.filter (fun (k, v) -> not (k.Contains('.')) && v.Length > 0 && v.Length <= 128)
+                    |> List.map (fun (k, v) ->
+                        facetEdge fromId BundleEdgeKind.HasFacet k (GraphFacet.Field(k, v.ToLowerInvariant())))
+
                 let facetEdges =
                     [ yield facetEdge fromId BundleEdgeKind.HasFacet "type" (GraphFacet.Kind conceptKind)
-                      yield facetEdge fromId BundleEdgeKind.HasFacet "status" (GraphFacet.Status(doc.GetLifecycleStatus()))
-                      yield facetEdge fromId BundleEdgeKind.HasFacet "trust" (GraphFacet.Trust(doc.GetTrustTier()))
+                      yield facetEdge fromId BundleEdgeKind.HasFacet "status" (GraphFacet.Status data.Status)
+                      yield facetEdge fromId BundleEdgeKind.HasFacet "trust" (GraphFacet.Trust data.Trust)
                       match atlas.Domain with
                       | Some d -> yield facetEdge fromId BundleEdgeKind.HasFacet "domain" (GraphFacet.Domain(d.Trim().ToLowerInvariant()))
                       | None -> ()
@@ -396,7 +510,7 @@ module OkfBundleGraph =
                       | Some ep -> yield facetEdge fromId BundleEdgeKind.HasFacet "epistemic" (GraphFacet.Epistemic ep.Basis)
                       | None -> () ]
 
-                linkEdges @ supersedesEdges @ dependsEdges @ implementationEdges @ facetEdges)
+                linkEdges @ extLinkEdges @ parentEdges @ supersedesEdges @ dependsEdges @ implementationEdges @ facetEdges @ extFieldFacetEdges)
 
         let stubTargets =
             edgePairs
@@ -422,7 +536,8 @@ module OkfBundleGraph =
             match b.Edge.Kind with
             | BundleEdgeKind.SupersededBy
             | BundleEdgeKind.Supersedes
-            | BundleEdgeKind.DependsOn -> true
+            | BundleEdgeKind.DependsOn
+            | BundleEdgeKind.Parent -> true
             | _ -> false
 
         let checkContourBoundary (_kind: BundleEdgeKind) (binding: EdgeBinding<BundleNodeId, BundleEdge>) (fromSort: BundleNodeSort) (toSort: BundleNodeSort) =
@@ -480,6 +595,7 @@ module OkfBundleGraph =
                   Subworld = w.Subworld |> Option.map (fun s -> s.Trim().ToLowerInvariant()) }
         | GraphFacet.Scope s -> GraphFacet.Scope(ScopeId(s.Value.Trim().ToLowerInvariant()))
         | GraphFacet.Project p -> GraphFacet.Project(p.Trim().ToLowerInvariant())
+        | GraphFacet.Field(k, v) -> GraphFacet.Field(k.Trim().ToLowerInvariant(), v.Trim().ToLowerInvariant())
         | other -> other
 
     /// <summary>

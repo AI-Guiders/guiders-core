@@ -111,6 +111,37 @@ internal static class KnowledgeCorpusRecall
                         preview = preview[..197] + "...";
                     break;
                 }
+
+                if (!matched)
+                {
+                    var tokens = q.Split(new[] { ' ', '\t', ',', ';' }, StringSplitOptions.RemoveEmptyEntries)
+                        .Where(t => t.Length >= 2)
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .ToArray();
+                    if (tokens.Length >= 2)
+                    {
+                        var combined = rel + "\n" + text;
+                        if (tokens.All(t => combined.Contains(t, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            matched = true;
+                            var bestScore = 0;
+                            for (var i = 0; i < lines.Length; i++)
+                            {
+                                var score = tokens.Count(t => lines[i].Contains(t, StringComparison.OrdinalIgnoreCase));
+                                if (score > bestScore)
+                                {
+                                    bestScore = score;
+                                    lineNo = i + 1;
+                                    preview = lines[i].Trim();
+                                    if (preview.Length > 200)
+                                        preview = preview[..197] + "...";
+                                }
+                            }
+                            if (preview.Length == 0)
+                                preview = ExtractPreview(text);
+                        }
+                    }
+                }
             }
             else
             {

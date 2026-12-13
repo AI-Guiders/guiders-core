@@ -98,9 +98,9 @@ public static class PhaseObjectCatalog
 
     private static readonly HashSet<string> MultiFacetWriteUnderlyings = new(StringComparer.Ordinal)
     {
-        "append_knowledge_file",
-        "write_knowledge_file",
-        "upsert_knowledge_section",
+        "kb_add",
+        "kb_update",
+        "kb_delete",
     };
 
     private static IEnumerable<CatalogHit> DedupeUnderlyingGroup(IGrouping<string, CatalogHit> g)

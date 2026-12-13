@@ -473,7 +473,9 @@ public sealed partial class NotesStorage
         string? query,
         bool validate,
         bool includeWarnings,
-        int limit)
+        int limit,
+        IReadOnlyDictionary<string, string>? where = null,
+        bool includeFields = false)
     {
         var clampedLimit = Math.Clamp(limit, 1, 500);
         var hasGraphQuery = !string.IsNullOrWhiteSpace(type)
@@ -488,7 +490,8 @@ public sealed partial class NotesStorage
             || !string.IsNullOrWhiteSpace(epistemic)
             || !string.IsNullOrWhiteSpace(edgeKind)
             || !string.IsNullOrWhiteSpace(connectedTo)
-            || !string.IsNullOrWhiteSpace(query);
+            || !string.IsNullOrWhiteSpace(query)
+            || (where is not null && where.Count > 0);
 
         var (entry, cacheState) = GetOrBuildKnowledgeGraph(knowledgeDir, refresh: false);
         var graph = entry.Graph;
@@ -546,6 +549,14 @@ public sealed partial class NotesStorage
                 if (eb is not null)
                     facets.Add(GraphFacet.NewEpistemic(eb.Value));
             }
+            if (where is not null)
+            {
+                foreach (var kv in where)
+                {
+                    if (!string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value))
+                        facets.Add(GraphFacet.NewField(kv.Key.Trim(), kv.Value.Trim()));
+                }
+            }
 
             var connectedOpt = FSharpOption<BundleNodeId>.None;
             if (!string.IsNullOrWhiteSpace(connectedTo))
@@ -595,6 +606,9 @@ public sealed partial class NotesStorage
                         scope = c.Atlas.Scope is not null ? c.Atlas.Scope.Value.Value : null,
                         project = c.Atlas.Project?.Value,
                         epistemic = c.Atlas.Epistemic is not null ? c.Atlas.Epistemic.Value.Basis.WireValue : null,
+                        fields = includeFields && c.Extensions is not null
+                            ? c.Extensions.ToDictionary(kv => kv.Key, kv => NormalizeYamlForJson(kv.Value), StringComparer.Ordinal)
+                            : null,
                         out_degree = Graph.outBindings(nid, graph).Count(b => !BundleEdgeKindModule.isFacetEdge(b.Edge.Kind)),
                         in_degree = Graph.inBindings(nid, graph).Count(b => !BundleEdgeKindModule.isFacetEdge(b.Edge.Kind))
                     };

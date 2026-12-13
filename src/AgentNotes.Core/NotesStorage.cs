@@ -252,20 +252,26 @@ public sealed partial class NotesStorage
             okfDoc = _conceptReader.Read(full);
             if (okfDoc.Frontmatter is not null)
             {
-                var atlas = AtlasProfile.FromDocument(okfDoc);
-                frontmatterSummary = new
+                var fmMap = new Dictionary<string, object?>(StringComparer.Ordinal)
                 {
-                    type = okfDoc.Frontmatter.Type,
-                    title = okfDoc.Frontmatter.Title,
-                    description = okfDoc.Frontmatter.Description,
-                    status = okfDoc.Frontmatter.Status,
-                    contour = atlas.Contour is not null ? atlas.Contour.Value.WireValue : null,
-                    world = atlas.World is not null ? atlas.World.Value.DottedId : null,
-                    layer = atlas.Layer is not null ? atlas.Layer.Value.WireValue : null,
-                    trust = okfDoc.GetTrustTier().ToString(),
-                    epistemic_basis = atlas.Epistemic is not null ? atlas.Epistemic.Value.Basis.ToString() : null,
-                    tags = okfDoc.Frontmatter.Tags,
+                    ["type"] = okfDoc.Frontmatter.Type,
+                    ["title"] = okfDoc.Frontmatter.Title,
+                    ["description"] = okfDoc.Frontmatter.Description,
+                    ["status"] = okfDoc.Frontmatter.Status,
+                    ["superseded_by"] = okfDoc.Frontmatter.SupersededBy,
+                    ["stale_after"] = okfDoc.Frontmatter.StaleAfter,
+                    ["tags"] = okfDoc.Frontmatter.Tags,
+                    ["trust"] = okfDoc.GetTrustTier().ToString(),
                 };
+                if (okfDoc.Frontmatter.Extensions is not null)
+                {
+                    foreach (var kv in okfDoc.Frontmatter.Extensions)
+                    {
+                        if (!fmMap.ContainsKey(kv.Key))
+                            fmMap[kv.Key] = NormalizeYamlForJson(kv.Value);
+                    }
+                }
+                frontmatterSummary = fmMap;
             }
         }
         catch (Exception ex)
@@ -372,6 +378,33 @@ public sealed partial class NotesStorage
         }, JsonOptions);
     }
 
+    internal static object? NormalizeYamlForJson(object? value)
+    {
+        if (value is null)
+            return null;
+        if (value is string or bool or int or long or double or float or decimal)
+            return value;
+        if (value is System.Collections.IDictionary dict)
+        {
+            var res = new Dictionary<string, object?>(StringComparer.Ordinal);
+            foreach (System.Collections.DictionaryEntry entry in dict)
+            {
+                var k = entry.Key?.ToString();
+                if (!string.IsNullOrWhiteSpace(k))
+                    res[k] = NormalizeYamlForJson(entry.Value);
+            }
+            return res;
+        }
+        if (value is System.Collections.IEnumerable seq)
+        {
+            var list = new List<object?>();
+            foreach (var item in seq)
+                list.Add(NormalizeYamlForJson(item));
+            return list;
+        }
+        return value.ToString();
+    }
+
     /// <summary>Return a substring of <paramref name="text"/> by line numbers. <paramref name="firstLine1Based"/> is 1-based. <paramref name="maxLineCount"/>: null = to EOF, 0 = empty, N = at most N lines.</summary>
     internal static string SliceTextByLines(string text, int firstLine1Based, int? maxLineCount)
     {
@@ -433,7 +466,9 @@ public sealed partial class NotesStorage
         string? query = null,
         bool validate = false,
         bool includeWarnings = false,
-        int limit = 200)
+        int limit = 200,
+        IReadOnlyDictionary<string, string>? where = null,
+        bool includeFields = false)
     {
         var root = ResolveKnowledgeRoot(knowledgePath, knowledgeRootId);
         var knowledgeRoot = Path.Combine(root, KnowledgeDirName);
@@ -463,7 +498,9 @@ public sealed partial class NotesStorage
             query,
             validate,
             includeWarnings,
-            limit);
+            limit,
+            where,
+            includeFields);
     }
 
     /// <summary><c>subdir=.</c> = knowledge-root hub files only (no recursive dump).</summary>

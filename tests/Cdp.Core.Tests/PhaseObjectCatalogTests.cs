@@ -13,7 +13,7 @@ public class PhaseObjectCatalogTests
         var hits = PhaseObjectCatalog.Query(Seed, CdpPhase.Explore, CdpObjectKind.Kb, CdpIntent.Cite);
         Assert.Contains(hits, h => h.Affordance.PrefixedName == "memory_world_recall_knowledge");
         Assert.Contains(hits, h => h.Affordance.PrefixedName == "memory_world_knowledge_tags");
-        Assert.DoesNotContain(hits, h => h.Affordance.PrefixedName == "memory_world_write_knowledge_file");
+        Assert.DoesNotContain(hits, h => h.Affordance.PrefixedName == "memory_world_kb_add");
     }
 
     [Fact]
@@ -23,7 +23,7 @@ public class PhaseObjectCatalogTests
         Assert.Contains(hits, h => h.Affordance.PrefixedName == "memory_world_get_definition");
         Assert.Contains(hits, h => h.Affordance.PrefixedName == "memory_world_recall_knowledge");
         Assert.Contains(hits, h => h.Affordance.PrefixedName == "memory_world_knowledge_tags");
-        Assert.DoesNotContain(hits, h => h.Affordance.UnderlyingName == "list_knowledge_files");
+        Assert.DoesNotContain(hits, h => h.Affordance.UnderlyingName == "kb_list");
         Assert.DoesNotContain(hits, h => h.Affordance.PrefixedName == "memory_project_get_definition");
         Assert.True(hits.Count <= PhaseObjectCatalog.DefaultListToolsLimit);
     }
@@ -33,7 +33,7 @@ public class PhaseObjectCatalogTests
     {
         var hits = PhaseObjectCatalog.Query(
             Seed, CdpPhase.Explore, CdpObjectKind.Kb, CdpIntent.Find, limit: PhaseObjectCatalog.MaxQueryLimit);
-        Assert.Contains(hits, h => h.Affordance.UnderlyingName == "list_knowledge_files");
+        Assert.Contains(hits, h => h.Affordance.UnderlyingName == "kb_list");
     }
 
     [Fact]
@@ -76,7 +76,7 @@ public class PhaseObjectCatalogTests
         var hits = PhaseObjectCatalog.Query(
             Seed, CdpPhase.Explore, CdpObjectKind.Kb, CdpIntent.Cite, limit: PhaseObjectCatalog.MaxQueryLimit);
         var tags = hits.First(h => h.Affordance.PrefixedName == "memory_world_knowledge_tags");
-        var list = hits.FirstOrDefault(h => h.Affordance.PrefixedName == "memory_world_list_knowledge_files");
+        var list = hits.FirstOrDefault(h => h.Affordance.PrefixedName == "memory_world_kb_list");
         if (list is not null)
             Assert.True(tags.Score >= list.Score);
     }
@@ -88,7 +88,7 @@ public class PhaseObjectCatalogTests
         Assert.InRange(cold.Count, 1, PhaseObjectCatalog.DefaultListToolsLimit);
         Assert.All(cold, a => Assert.Contains(CdpObjectKind.Kb, a.Objects));
         Assert.Contains(cold, a => a.PrefixedName == "memory_world_get_definition");
-        Assert.DoesNotContain(cold, a => a.UnderlyingName == "list_knowledge_files");
+        Assert.DoesNotContain(cold, a => a.UnderlyingName == "kb_list");
         Assert.All(cold, a => Assert.Contains(CdpPhase.Recall, a.Phases));
     }
 
@@ -186,14 +186,14 @@ public class PhaseObjectCatalogTests
     }
 
     [Fact]
-    public void Act_Kb_Change_Keeps_World_And_Project_Append()
+    public void Act_Kb_Change_Keeps_World_And_Project_Update()
     {
         var hits = PhaseObjectCatalog.Query(
             Seed, CdpPhase.Act, CdpObjectKind.Kb, CdpIntent.Change, limit: PhaseObjectCatalog.MaxQueryLimit);
-        Assert.Contains(hits, h => h.Affordance.PrefixedName == "memory_world_append_knowledge_file");
-        Assert.Contains(hits, h => h.Affordance.PrefixedName == "memory_project_append_knowledge_file");
-        var projectAppend = hits.First(h => h.Affordance.PrefixedName == "memory_project_append_knowledge_file");
-        Assert.Contains("kolb JOURNAL", projectAppend.Affordance.Hint);
+        Assert.Contains(hits, h => h.Affordance.PrefixedName == "memory_world_kb_update");
+        Assert.Contains(hits, h => h.Affordance.PrefixedName == "memory_project_kb_update");
+        var projectUpdate = hits.First(h => h.Affordance.PrefixedName == "memory_project_kb_update");
+        Assert.Contains("kolb JOURNAL", projectUpdate.Affordance.Hint);
     }
 
     [Fact]
@@ -202,8 +202,8 @@ public class PhaseObjectCatalogTests
         var hits = PhaseObjectCatalog.Query(Seed, CdpPhase.Plan, CdpObjectKind.Kb, CdpIntent.Find);
         Assert.Contains(hits, h => h.Affordance.UnderlyingName == "get_procedure");
         Assert.Contains(hits, h => h.Affordance.UnderlyingName == "get_definition");
-        Assert.Contains(hits, h => h.Affordance.UnderlyingName == "list_knowledge_files");
-        Assert.DoesNotContain(hits, h => h.Affordance.UnderlyingName == "write_knowledge_file");
+        Assert.Contains(hits, h => h.Affordance.UnderlyingName == "kb_list");
+        Assert.DoesNotContain(hits, h => h.Affordance.UnderlyingName == "kb_add");
     }
 
     [Fact]
