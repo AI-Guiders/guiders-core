@@ -468,7 +468,8 @@ public sealed partial class NotesStorage
         bool includeWarnings = false,
         int limit = 200,
         IReadOnlyDictionary<string, string>? where = null,
-        bool includeFields = false)
+        bool includeFields = false,
+        JsonElement? whereJson = null)
     {
         var root = ResolveKnowledgeRoot(knowledgePath, knowledgeRootId);
         var knowledgeRoot = Path.Combine(root, KnowledgeDirName);
@@ -500,7 +501,8 @@ public sealed partial class NotesStorage
             includeWarnings,
             limit,
             where,
-            includeFields);
+            includeFields,
+            whereJson);
     }
 
     /// <summary><c>subdir=.</c> = knowledge-root hub files only (no recursive dump).</summary>
@@ -572,11 +574,11 @@ public sealed partial class NotesStorage
             scopeOnly);
     }
 
-    private void InvalidateKnowledgeTagIndex(string repoRoot)
+    private void InvalidateKnowledgeTagIndex(string repoRoot, params string[] changedRelativePaths)
     {
         var knowledgeDir = Path.Combine(repoRoot, KnowledgeDirName);
         KnowledgeTagIndex.Invalidate(knowledgeDir);
-        InvalidateKnowledgeGraphCache(knowledgeDir);
+        InvalidateKnowledgeGraphCache(knowledgeDir, changedRelativePaths);
     }
 
     private static readonly JsonSerializerOptions JsonOptions = AigJson.Indented;
@@ -603,7 +605,7 @@ public sealed partial class NotesStorage
         if (!string.IsNullOrWhiteSpace(dir))
             Directory.CreateDirectory(dir);
         File.WriteAllText(fullPath, content, Utf8NoBom);
-        InvalidateKnowledgeTagIndex(root);
+        InvalidateKnowledgeTagIndex(root, filePath);
         GitCommitKnowledge(root, fullPath, $"write");
         return "OK";
     }
@@ -619,7 +621,7 @@ public sealed partial class NotesStorage
             Directory.CreateDirectory(dir);
         var separator = existing.Length > 0 && !existing.EndsWith('\n') ? "\n" : "";
         File.WriteAllText(fullPath, existing + separator + content, Utf8NoBom);
-        InvalidateKnowledgeTagIndex(root);
+        InvalidateKnowledgeTagIndex(root, filePath);
         GitCommitKnowledge(root, fullPath, "append");
         return "OK";
     }
@@ -635,7 +637,7 @@ public sealed partial class NotesStorage
         var existing = File.Exists(fullPath) ? File.ReadAllText(fullPath, Encoding.UTF8) : "";
         var next = SectionMarkup.UpsertBlock(existing, sectionId, content);
         File.WriteAllText(fullPath, next, Utf8NoBom);
-        InvalidateKnowledgeTagIndex(root);
+        InvalidateKnowledgeTagIndex(root, filePath);
         GitCommitKnowledge(root, fullPath, $"upsert section {sectionId}");
         return "OK";
     }
@@ -648,7 +650,7 @@ public sealed partial class NotesStorage
         if (!File.Exists(fullPath))
             return "NO_CHANGES";
         File.Delete(fullPath);
-        InvalidateKnowledgeTagIndex(root);
+        InvalidateKnowledgeTagIndex(root, filePath);
         GitCommitKnowledge(root, fullPath, "delete file");
         return "OK";
     }
@@ -671,7 +673,7 @@ public sealed partial class NotesStorage
         var after = existing[(end + endMarker.Length)..].TrimStart('\r', '\n');
         var next = JoinBlocks(before, after);
         File.WriteAllText(fullPath, next, Utf8NoBom);
-        InvalidateKnowledgeTagIndex(root);
+        InvalidateKnowledgeTagIndex(root, filePath);
         GitCommitKnowledge(root, fullPath, $"delete section {sectionId}");
         return "OK";
     }
@@ -781,7 +783,7 @@ public sealed partial class NotesStorage
         if (!string.IsNullOrWhiteSpace(dir))
             Directory.CreateDirectory(dir);
         File.WriteAllText(fullPath, normalized, Utf8NoBom);
-        InvalidateKnowledgeTagIndex(root);
+        InvalidateKnowledgeTagIndex(root, filePath);
         GitCommitKnowledge(root, fullPath, "normalize sections");
         return "OK";
     }

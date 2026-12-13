@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Text;
 using System.Text.Json;
 using AIGuiders.Platform.Modeling.Graphs;
 using AgentNotes.Modeling;
@@ -10,21 +11,62 @@ namespace AgentNotes.Core;
 
 public sealed partial class NotesStorage
 {
-    private sealed record KnowledgeGraphCacheEntry(
-        string Stamp,
-        BundleContent Bundle,
-        Graph<BundleNodeId, BundleNode, BundleEdge> Graph);
+    private sealed record CachedKnowledgeFileState(
+        string RelativePath,
+        long LastWriteTimeUtcTicks,
+        long Length,
+        BundleFile File,
+        PreparedConcept? Prepared);
+
+    private sealed class CachedValidationSnapshot
+    {
+        public required IBundleValidator Validator { get; init; }
+        public required DateTimeOffset CachedAtUtc { get; init; }
+        public required BundleValidationResult OkfResult { get; init; }
+        public required GraphValidationResult<BundleNodeId, BundleEdge> GraphValidation { get; init; }
+        public required AtlasFinding[] AtlasFindings { get; init; }
+    }
+
+    private sealed class KnowledgeGraphCacheEntry
+    {
+        public required string Stamp { get; init; }
+        public required BundleContent Bundle { get; init; }
+        public required Graph<BundleNodeId, BundleNode, BundleEdge> Graph { get; init; }
+        public required Graph<FileIndexNodeId, FileIndexNode, FileIndexEdge> FileIndex { get; init; }
+        public required IReadOnlyDictionary<string, CachedKnowledgeFileState> FileStates { get; init; }
+        public readonly ConcurrentDictionary<string, byte> DirtyPaths = new(StringComparer.OrdinalIgnoreCase);
+        public volatile bool Invalidated;
+        public volatile bool ForceReparseAll;
+        public CachedValidationSnapshot? Validation;
+        public readonly object ValidationLock = new();
+    }
 
     private static readonly ConcurrentDictionary<string, KnowledgeGraphCacheEntry> KnowledgeGraphCache =
         new(StringComparer.OrdinalIgnoreCase);
 
-    private static void InvalidateKnowledgeGraphCache(string knowledgeDirAbsolute)
+    private static void InvalidateKnowledgeGraphCache(string knowledgeDirAbsolute, params string[] changedRelativePaths)
     {
         if (string.IsNullOrWhiteSpace(knowledgeDirAbsolute))
             return;
 
         var root = Path.GetFullPath(knowledgeDirAbsolute);
-        KnowledgeGraphCache.TryRemove(root, out _);
+        if (!KnowledgeGraphCache.TryGetValue(root, out var existing))
+            return;
+
+        existing.Invalidated = true;
+        if (changedRelativePaths.Length == 0)
+        {
+            existing.ForceReparseAll = true;
+            return;
+        }
+
+        foreach (var path in changedRelativePaths)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+                continue;
+            var norm = path.Replace('\\', '/').TrimStart('/');
+            existing.DirtyPaths[norm] = 1;
+        }
     }
 
     /// <summary>
@@ -59,12 +101,11 @@ public sealed partial class NotesStorage
         var clampedLimit = Math.Clamp(limit, 1, 500);
 
         var (entry, cacheState) = GetOrBuildKnowledgeGraph(knowledgeDir, refresh);
-        var bundle = entry.Bundle;
         var graph = entry.Graph;
 
         return normalizedMode switch
         {
-            "validate" => BuildGraphValidateJson(knowledgeDir, cacheState, bundle, graph, clampedLimit),
+            "validate" => BuildGraphValidateJson(knowledgeDir, cacheState, entry, clampedLimit),
             "slice" => BuildGraphSliceJson(knowledgeDir, cacheState, graph, conceptId, clampedHops, clampedLimit),
             "path" => BuildGraphPathJson(knowledgeDir, cacheState, graph, conceptId, targetId),
             "mermaid" => BuildGraphMermaidJson(knowledgeDir, cacheState, graph, conceptId, clampedHops),
@@ -72,59 +113,264 @@ public sealed partial class NotesStorage
         };
     }
 
+    private sealed record ScannedMarkdownFile(
+        string RelativePath,
+        string FullPath,
+        long LastWriteTimeUtcTicks,
+        long Length);
+
     private (KnowledgeGraphCacheEntry Entry, string CacheState) GetOrBuildKnowledgeGraph(string knowledgeDir, bool refresh)
     {
-        var stamp = ComputeKnowledgeStamp(knowledgeDir);
+        var (stamp, allFiles, allDirs, mdFiles) = ScanKnowledgeDirectory(knowledgeDir);
+        KnowledgeGraphCache.TryGetValue(knowledgeDir, out var cached);
+
         if (!refresh
-            && KnowledgeGraphCache.TryGetValue(knowledgeDir, out var cached)
-            && string.Equals(cached.Stamp, stamp, StringComparison.Ordinal))
+            && cached is not null
+            && !cached.Invalidated
+            && !cached.ForceReparseAll
+            && cached.DirtyPaths.IsEmpty
+            && string.Equals(cached.Stamp, stamp, StringComparison.Ordinal)
+            && cached.FileStates.Count == mdFiles.Count)
         {
             return (cached, "hit");
         }
 
         var cacheState = refresh ? "refresh" : "miss";
-        var bundle = BundleContent.LoadFromDirectory(knowledgeDir);
-        var graph = OkfBundleGraph.build(_conceptReader, bundle);
-        var fresh = new KnowledgeGraphCacheEntry(stamp, bundle, graph);
+        var canReuse = !refresh && cached is not null && !cached.ForceReparseAll;
+        var nextStates = new CachedKnowledgeFileState[mdFiles.Count];
+        var toParseIndices = new List<int>();
+
+        for (var i = 0; i < mdFiles.Count; i++)
+        {
+            var item = mdFiles[i];
+            if (canReuse
+                && cached!.FileStates.TryGetValue(item.RelativePath, out var prev)
+                && !cached.DirtyPaths.ContainsKey(item.RelativePath)
+                && prev.LastWriteTimeUtcTicks == item.LastWriteTimeUtcTicks
+                && prev.Length == item.Length)
+            {
+                nextStates[i] = prev;
+            }
+            else
+            {
+                toParseIndices.Add(i);
+            }
+        }
+
+        if (toParseIndices.Count > 16)
+        {
+            Parallel.For(0, toParseIndices.Count, k =>
+            {
+                var idx = toParseIndices[k];
+                nextStates[idx] = ReadAndPrepareKnowledgeFile(mdFiles[idx]);
+            });
+        }
+        else
+        {
+            foreach (var idx in toParseIndices)
+            {
+                nextStates[idx] = ReadAndPrepareKnowledgeFile(mdFiles[idx]);
+            }
+        }
+
+        var bundleFiles = new BundleFile[nextStates.Length];
+        var stateMap = new Dictionary<string, CachedKnowledgeFileState>(nextStates.Length, StringComparer.OrdinalIgnoreCase);
+        var prepared = new List<PreparedConcept>(nextStates.Length);
+
+        for (var i = 0; i < nextStates.Length; i++)
+        {
+            var st = nextStates[i];
+            bundleFiles[i] = st.File;
+            stateMap[st.RelativePath] = st;
+            if (st.Prepared is not null)
+                prepared.Add(st.Prepared);
+        }
+
+        var bundle = new BundleContent(knowledgeDir, bundleFiles, allFiles, allDirs);
+        var built = OkfBundleGraph.buildFromPreparedWithIndex(bundle, prepared);
+        var fresh = new KnowledgeGraphCacheEntry
+        {
+            Stamp = stamp,
+            Bundle = bundle,
+            Graph = built.Graph,
+            FileIndex = built.FileIndex,
+            FileStates = stateMap
+        };
         KnowledgeGraphCache[knowledgeDir] = fresh;
         return (fresh, cacheState);
     }
 
-    private static string ComputeKnowledgeStamp(string knowledgeDir)
+    private CachedKnowledgeFileState ReadAndPrepareKnowledgeFile(ScannedMarkdownFile item)
     {
-        var count = 0;
+        var raw = File.ReadAllText(item.FullPath, Encoding.UTF8);
+        var content = raw.StartsWith('\uFEFF') ? raw[1..] : raw;
+        var file = new BundleFile(item.RelativePath, content);
+        var preparedOpt = OkfBundleGraph.tryPrepareConcept(_conceptReader, file);
+        return new CachedKnowledgeFileState(
+            item.RelativePath,
+            item.LastWriteTimeUtcTicks,
+            item.Length,
+            file,
+            preparedOpt is not null ? preparedOpt.Value : null);
+    }
+
+    private static (string Stamp, HashSet<string> AllFiles, HashSet<string> AllDirs, List<ScannedMarkdownFile> MdFiles)
+        ScanKnowledgeDirectory(string knowledgeDir)
+    {
+        var fullRoot = Path.GetFullPath(knowledgeDir);
+        var comparison = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var allFiles = new HashSet<string>(comparison);
+        var allDirs = new HashSet<string>(comparison);
+        var mdFiles = new List<ScannedMarkdownFile>();
+        var visitedDirs = new HashSet<string>(comparison);
+
+        var rootDir = new DirectoryInfo(fullRoot);
+        if (IsReparsePointEscapingBundle(fullRoot, rootDir, out var resolvedRoot))
+            return ("0:0:0", allFiles, allDirs, mdFiles);
+
+        visitedDirs.Add(resolvedRoot ?? rootDir.FullName);
+
         var maxTicks = 0L;
-        foreach (var path in Directory.EnumerateFiles(knowledgeDir, "*.md", SearchOption.AllDirectories))
+        var totalBytes = 0L;
+        var stack = new Stack<DirectoryInfo>();
+        stack.Push(rootDir);
+
+        while (stack.Count > 0)
         {
-            var rel = Path.GetRelativePath(knowledgeDir, path);
-            if (rel.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries)
-                .Any(seg => seg.StartsWith('.')))
+            var current = stack.Pop();
+            IEnumerable<FileSystemInfo> entries;
+            try
+            {
+                entries = current.EnumerateFileSystemInfos("*", SearchOption.TopDirectoryOnly);
+            }
+            catch
             {
                 continue;
             }
 
-            count++;
-            var ticks = File.GetLastWriteTimeUtc(path).Ticks;
-            if (ticks > maxTicks)
-                maxTicks = ticks;
+            foreach (var entry in entries)
+            {
+                if (entry.Name.StartsWith('.'))
+                    continue;
+
+                if (entry is DirectoryInfo subDir)
+                {
+                    if (IsReparsePointEscapingBundle(fullRoot, subDir, out var resolvedSub))
+                        continue;
+
+                    if (!visitedDirs.Add(resolvedSub ?? subDir.FullName))
+                        continue;
+
+                    var relDir = Path.GetRelativePath(fullRoot, subDir.FullName).Replace('\\', '/').TrimStart('/');
+                    allDirs.Add(relDir);
+                    stack.Push(subDir);
+                }
+                else if (entry is FileInfo file)
+                {
+                    if (IsReparsePointEscapingBundle(fullRoot, file, out _))
+                        continue;
+
+                    var rel = Path.GetRelativePath(fullRoot, file.FullName).Replace('\\', '/').TrimStart('/');
+                    allFiles.Add(rel);
+
+                    if (file.Name.EndsWith(".md", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var ticks = file.LastWriteTimeUtc.Ticks;
+                        var len = file.Length;
+                        if (ticks > maxTicks)
+                            maxTicks = ticks;
+                        totalBytes += len;
+                        mdFiles.Add(new ScannedMarkdownFile(rel, file.FullName, ticks, len));
+                    }
+                }
+            }
         }
 
-        return $"{count}:{maxTicks}";
+        mdFiles.Sort((a, b) => string.Compare(a.RelativePath, b.RelativePath, StringComparison.Ordinal));
+        var stamp = $"{mdFiles.Count}:{maxTicks}:{totalBytes}";
+        return (stamp, allFiles, allDirs, mdFiles);
+    }
+
+    private static bool IsReparsePointEscapingBundle(string fullRoot, FileSystemInfo info, out string? resolvedFullPath)
+    {
+        resolvedFullPath = null;
+        if ((info.Attributes & FileAttributes.ReparsePoint) == 0)
+            return false;
+
+        try
+        {
+            if (info.LinkTarget is not null)
+            {
+                var resolved = info.ResolveLinkTarget(returnFinalTarget: true);
+                if (resolved is not null)
+                {
+                    resolvedFullPath = resolved.FullName;
+                    if (!BundlePathResolver.IsInsideBundle(fullRoot, resolved.FullName))
+                        return true;
+                }
+            }
+        }
+        catch
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private CachedValidationSnapshot GetOrComputeValidation(KnowledgeGraphCacheEntry entry)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var existing = entry.Validation;
+        if (existing is not null
+            && ReferenceEquals(existing.Validator, _bundleValidator)
+            && (now - existing.CachedAtUtc) < TimeSpan.FromMinutes(5))
+        {
+            return existing;
+        }
+
+        lock (entry.ValidationLock)
+        {
+            existing = entry.Validation;
+            if (existing is not null
+                && ReferenceEquals(existing.Validator, _bundleValidator)
+                && (now - existing.CachedAtUtc) < TimeSpan.FromMinutes(5))
+            {
+                return existing;
+            }
+
+            var okfResult = _bundleValidator.Validate(entry.Bundle);
+            var graphValidation = OkfBundleGraph.validate(entry.Graph);
+            var atlasFindings = entry.Graph.Nodes.Values
+                .OfType<BundleNode.Concept>()
+                .SelectMany(c => AtlasValidation.validateContourLocation(c.Item.Id.ToRelativeFilePath(), c.Item.Atlas))
+                .ToArray();
+
+            var fresh = new CachedValidationSnapshot
+            {
+                Validator = _bundleValidator,
+                CachedAtUtc = now,
+                OkfResult = okfResult,
+                GraphValidation = graphValidation,
+                AtlasFindings = atlasFindings
+            };
+            entry.Validation = fresh;
+            return fresh;
+        }
     }
 
     private string BuildGraphValidateJson(
         string knowledgeDir,
         string cacheState,
-        BundleContent bundle,
-        Graph<BundleNodeId, BundleNode, BundleEdge> graph,
+        KnowledgeGraphCacheEntry entry,
         int limit)
     {
-        var okfResult = _bundleValidator.Validate(bundle);
-        var graphValidation = OkfBundleGraph.validate(graph);
+        var graph = entry.Graph;
+        var snapshot = GetOrComputeValidation(entry);
+        var okfResult = snapshot.OkfResult;
+        var graphValidation = snapshot.GraphValidation;
 
-        var atlasFindings = graph.Nodes.Values
-            .OfType<BundleNode.Concept>()
-            .SelectMany(c => AtlasValidation.validateContourLocation(c.Item.Id.ToRelativeFilePath(), c.Item.Atlas))
+        var atlasFindings = snapshot.AtlasFindings
             .Take(limit)
             .Select(f => new
             {
@@ -164,7 +410,7 @@ public sealed partial class NotesStorage
 
         return JsonSerializer.Serialize(new
         {
-            ok = okfResult.IsConformant && graphValidation.IsValid && atlasFindings.Length == 0,
+            ok = okfResult.IsConformant && graphValidation.IsValid && snapshot.AtlasFindings.Length == 0,
             mode = "validate",
             cache = cacheState,
             knowledge_root = knowledgeDir,
@@ -179,7 +425,7 @@ public sealed partial class NotesStorage
             okf_warnings = okfResult.WarningCount,
             okf_info = okfResult.InfoCount,
             graph_issue_count = graphValidation.Issues.Length,
-            atlas_issue_count = atlasFindings.Length,
+            atlas_issue_count = snapshot.AtlasFindings.Length,
             graph_issues = graphIssues,
             atlas_issues = atlasFindings,
             findings = prioritizedOkfFindings
@@ -372,14 +618,14 @@ public sealed partial class NotesStorage
         string.IsNullOrWhiteSpace(value) ? FSharpOption<string>.None : FSharpOption<string>.Some(value.Trim());
 
     private object BuildValidationPayload(
-        BundleContent bundle,
-        Graph<BundleNodeId, BundleNode, BundleEdge> graph,
+        KnowledgeGraphCacheEntry entry,
         int limit,
         string? filterRelPath = null,
         bool includeWarnings = false)
     {
-        var okfResult = _bundleValidator.Validate(bundle);
-        var graphValidation = OkfBundleGraph.validate(graph);
+        var snapshot = GetOrComputeValidation(entry);
+        var okfResult = snapshot.OkfResult;
+        var graphValidation = snapshot.GraphValidation;
 
         var normFilter = string.IsNullOrWhiteSpace(filterRelPath)
             ? null
@@ -389,11 +635,11 @@ public sealed partial class NotesStorage
             : null;
         var filterNodeId = filterConcept is not null ? BundleNodeId.NewConcept(filterConcept.Value.Value) : null;
 
-        var atlasAll = graph.Nodes.Values
-            .OfType<BundleNode.Concept>()
-            .Where(c => normFilter is null || string.Equals(c.Item.Id.ToRelativeFilePath(), normFilter, StringComparison.OrdinalIgnoreCase))
-            .SelectMany(c => AtlasValidation.validateContourLocation(c.Item.Id.ToRelativeFilePath(), c.Item.Atlas))
-            .ToArray();
+        var atlasAll = normFilter is null
+            ? snapshot.AtlasFindings
+            : snapshot.AtlasFindings
+                .Where(f => string.Equals(f.RelativePath, normFilter, StringComparison.OrdinalIgnoreCase))
+                .ToArray();
 
         var graphAll = graphValidation.Issues
             .Where(i => filterNodeId is null
@@ -475,9 +721,13 @@ public sealed partial class NotesStorage
         bool includeWarnings,
         int limit,
         IReadOnlyDictionary<string, string>? where = null,
-        bool includeFields = false)
+        bool includeFields = false,
+        JsonElement? whereJson = null)
     {
         var clampedLimit = Math.Clamp(limit, 1, 500);
+        var parsedWhereFilter = ConceptFilterParser.ParseOptional(whereJson)
+            ?? ConceptFilterParser.FromStringMap(where);
+
         var hasGraphQuery = !string.IsNullOrWhiteSpace(type)
             || !string.IsNullOrWhiteSpace(domain)
             || !string.IsNullOrWhiteSpace(world)
@@ -491,81 +741,92 @@ public sealed partial class NotesStorage
             || !string.IsNullOrWhiteSpace(edgeKind)
             || !string.IsNullOrWhiteSpace(connectedTo)
             || !string.IsNullOrWhiteSpace(query)
-            || (where is not null && where.Count > 0);
+            || parsedWhereFilter is not null;
 
         var (entry, cacheState) = GetOrBuildKnowledgeGraph(knowledgeDir, refresh: false);
         var graph = entry.Graph;
 
         if (hasGraphQuery)
         {
-            var facets = new List<GraphFacet>();
+            var clauses = new List<ConceptFilter>();
 
             if (!string.IsNullOrWhiteSpace(type))
             {
                 var k = ConceptKindModule.parse(type);
                 if (k is not null)
-                    facets.Add(GraphFacet.NewKind(k.Value));
+                    clauses.Add(ConceptFilter.NewFacet(GraphFacet.NewKind(k.Value)));
             }
             if (!string.IsNullOrWhiteSpace(domain))
-                facets.Add(GraphFacet.NewDomain(domain.Trim()));
+                clauses.Add(ConceptFilter.NewFacet(GraphFacet.NewDomain(domain.Trim())));
             if (!string.IsNullOrWhiteSpace(world))
             {
                 var w = WorldRefModule.parse(world);
                 if (w is not null)
-                    facets.Add(GraphFacet.NewWorld(w.Value));
+                    clauses.Add(ConceptFilter.NewFacet(GraphFacet.NewWorld(w.Value)));
             }
             if (!string.IsNullOrWhiteSpace(contour))
             {
                 var c = ContourModule.parse(contour);
                 if (c is not null)
-                    facets.Add(GraphFacet.NewContour(c.Value));
+                    clauses.Add(ConceptFilter.NewFacet(GraphFacet.NewContour(c.Value)));
             }
             if (!string.IsNullOrWhiteSpace(layer))
             {
                 var l = MemoryLayerModule.parse(layer);
                 if (l is not null)
-                    facets.Add(GraphFacet.NewLayer(l.Value));
+                    clauses.Add(ConceptFilter.NewFacet(GraphFacet.NewLayer(l.Value)));
             }
             if (!string.IsNullOrWhiteSpace(scope))
-                facets.Add(GraphFacet.NewScope(ScopeId.NewScopeId(scope.Trim())));
+                clauses.Add(ConceptFilter.NewFacet(GraphFacet.NewScope(ScopeId.NewScopeId(scope.Trim()))));
             if (!string.IsNullOrWhiteSpace(project))
-                facets.Add(GraphFacet.NewProject(project.Trim()));
+                clauses.Add(ConceptFilter.NewFacet(GraphFacet.NewProject(project.Trim())));
             if (!string.IsNullOrWhiteSpace(status))
             {
                 if (!Enum.TryParse<LifecycleStatus>(status.Trim(), ignoreCase: true, out var parsedStatus))
                     throw new ArgumentException($"Unsupported status '{status}'. Expected stable | draft | deprecated | unknown.");
-                facets.Add(GraphFacet.NewStatus(parsedStatus));
+                clauses.Add(ConceptFilter.NewFacet(GraphFacet.NewStatus(parsedStatus)));
             }
             if (!string.IsNullOrWhiteSpace(trust))
             {
                 var normTrust = trust.Trim().Replace("-", "", StringComparison.Ordinal).Replace("_", "", StringComparison.Ordinal);
                 if (!Enum.TryParse<TrustTier>(normTrust, ignoreCase: true, out var parsedTrust))
                     throw new ArgumentException($"Unsupported trust '{trust}'. Expected unverified | machine-confirmed | human-reviewed.");
-                facets.Add(GraphFacet.NewTrust(parsedTrust));
+                clauses.Add(ConceptFilter.NewFacet(GraphFacet.NewTrust(parsedTrust)));
             }
             if (!string.IsNullOrWhiteSpace(epistemic))
             {
                 var eb = EpistemicBasisModule.parse(epistemic);
                 if (eb is not null)
-                    facets.Add(GraphFacet.NewEpistemic(eb.Value));
+                    clauses.Add(ConceptFilter.NewFacet(GraphFacet.NewEpistemic(eb.Value)));
             }
-            if (where is not null)
-            {
-                foreach (var kv in where)
-                {
-                    if (!string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value))
-                        facets.Add(GraphFacet.NewField(kv.Key.Trim(), kv.Value.Trim()));
-                }
-            }
+            if (parsedWhereFilter is not null)
+                clauses.Add(parsedWhereFilter);
 
             var connectedOpt = FSharpOption<BundleNodeId>.None;
             if (!string.IsNullOrWhiteSpace(connectedTo))
             {
                 var trimmedTarget = connectedTo.Trim();
                 if (Uri.TryCreate(trimmedTarget, UriKind.Absolute, out var absUri) && !absUri.IsFile)
+                {
                     connectedOpt = FSharpOption<BundleNodeId>.Some(BundleNodeId.NewExternal(absUri.OriginalString));
+                }
                 else
-                    connectedOpt = FSharpOption<BundleNodeId>.Some(BundleNodeId.NewConcept(ConceptId.Parse(trimmedTarget).Value));
+                {
+                    var refRes = OkfBundleGraph.resolveConceptRef(FSharpOption<string>.None, trimmedTarget, entry.FileIndex);
+                    if (refRes is ConceptRefResolution.Resolved resolvedTarget)
+                    {
+                        connectedOpt = FSharpOption<BundleNodeId>.Some(BundleNodeId.NewConcept(resolvedTarget.Item.Id.Value));
+                    }
+                    else if (refRes is ConceptRefResolution.Ambiguous ambiguousTarget)
+                    {
+                        var paths = string.Join(", ", ambiguousTarget.Item.Select(m => m.Id.ToRelativeFilePath()).Take(5));
+                        throw new ArgumentException($"Ambiguous connected_to identifier '{trimmedTarget}' matched multiple nodes: {paths}. Specify path.");
+                    }
+                    else
+                    {
+                        connectedOpt = FSharpOption<BundleNodeId>.Some(BundleNodeId.NewConcept(ConceptId.Parse(trimmedTarget).Value));
+                    }
+                }
             }
 
             var edgeKindOpt = FSharpOption<BundleEdgeKind>.None;
@@ -577,11 +838,24 @@ public sealed partial class NotesStorage
                 edgeKindOpt = FSharpOption<BundleEdgeKind>.Some(parsedEdge.Value);
             }
 
-            var concepts = OkfBundleGraph.projectConcepts(
-                ListModule.OfSeq(facets),
-                connectedOpt,
-                edgeKindOpt,
-                ToNonEmptyOption(subdir),
+            if (FSharpOption<BundleNodeId>.get_IsSome(connectedOpt))
+                clauses.Add(ConceptFilter.NewConnectedTo(connectedOpt.Value, edgeKindOpt));
+            else if (FSharpOption<BundleEdgeKind>.get_IsSome(edgeKindOpt))
+                clauses.Add(ConceptFilter.NewEdgeKind(edgeKindOpt.Value));
+
+            if (!string.IsNullOrWhiteSpace(subdir))
+                clauses.Add(ConceptFilter.NewSubdir(subdir.Trim()));
+
+            var combinedFilter = clauses.Count switch
+            {
+                0 => ConceptFilter.MatchAll,
+                1 => clauses[0],
+                _ => ConceptFilterModule.andAll(clauses)
+            };
+
+            var concepts = OkfBundleGraph.filterConceptsWithIndex(
+                entry.FileIndex,
+                combinedFilter,
                 ToNonEmptyOption(query),
                 graph);
 
@@ -615,7 +889,7 @@ public sealed partial class NotesStorage
                 })
                 .ToArray();
 
-            var validationObj = validate ? BuildValidationPayload(entry.Bundle, graph, clampedLimit, includeWarnings: includeWarnings) : null;
+            var validationObj = validate ? BuildValidationPayload(entry, clampedLimit, includeWarnings: includeWarnings) : null;
             return JsonSerializer.Serialize(new
             {
                 path = searchDir,
@@ -667,7 +941,7 @@ public sealed partial class NotesStorage
             })
             .ToArray();
 
-        var validationSummary = validate ? BuildValidationPayload(entry.Bundle, graph, clampedLimit, includeWarnings: includeWarnings) : null;
+        var validationSummary = validate ? BuildValidationPayload(entry, clampedLimit, includeWarnings: includeWarnings) : null;
         return JsonSerializer.Serialize(new
         {
             path = searchDir,
@@ -727,7 +1001,7 @@ public sealed partial class NotesStorage
             })
             .ToArray();
 
-        var validation = BuildValidationPayload(entry.Bundle, graph, 25, norm);
+        var validation = BuildValidationPayload(entry, 25, norm);
         return new
         {
             concept_id = cid.Value,
@@ -752,7 +1026,7 @@ public sealed partial class NotesStorage
         }
 
         var (entry, cacheState) = GetOrBuildKnowledgeGraph(knowledgeDir, refresh: false);
-        var validation = BuildValidationPayload(entry.Bundle, entry.Graph, 50, filePath);
+        var validation = BuildValidationPayload(entry, 50, filePath);
         return JsonSerializer.Serialize(new
         {
             ok = true,

@@ -66,7 +66,7 @@ public sealed partial class NotesStorage
             ? new Dictionary<string, object?>(StringComparer.Ordinal)
             : new Dictionary<string, object?>(request.Fields, StringComparer.Ordinal);
 
-        var relativePath = ResolvePathForNewConcept(request, typeTrimmed, fields, graph);
+        var relativePath = ResolvePathForNewConcept(request, typeTrimmed, fields, graph, entry?.FileIndex);
         var fullPath = GetKnowledgeFilePathFromRoot(root, relativePath);
         if (File.Exists(fullPath))
             throw new InvalidOperationException($"Concept already exists at '{relativePath}'. Use kb_update to modify it.");
@@ -96,11 +96,11 @@ public sealed partial class NotesStorage
         if (!string.IsNullOrWhiteSpace(dir))
             Directory.CreateDirectory(dir);
         File.WriteAllText(fullPath, serialized, Utf8NoBom);
-        InvalidateKnowledgeTagIndex(root);
+        InvalidateKnowledgeTagIndex(root, relativePath);
         GitCommitKnowledge(root, fullPath, $"add {typeTrimmed.ToLowerInvariant()}");
 
-        var (afterEntry, _) = GetOrBuildKnowledgeGraph(knowledgeDir, refresh: true);
-        var validation = BuildValidationPayload(afterEntry.Bundle, afterEntry.Graph, 25, relativePath);
+        var (afterEntry, _) = GetOrBuildKnowledgeGraph(knowledgeDir, refresh: false);
+        var validation = BuildValidationPayload(afterEntry, 25, relativePath);
         return JsonSerializer.Serialize(new
         {
             ok = true,
@@ -243,18 +243,18 @@ public sealed partial class NotesStorage
         if (moved)
         {
             File.Delete(fullPath);
-            InvalidateKnowledgeTagIndex(root);
+            InvalidateKnowledgeTagIndex(root, resolvedPath, targetRelPath);
             GitCommitKnowledge(root, fullPath, $"move remove {resolvedPath}");
             GitCommitKnowledge(root, targetFullPath, $"move add {targetRelPath}");
         }
         else
         {
-            InvalidateKnowledgeTagIndex(root);
+            InvalidateKnowledgeTagIndex(root, targetRelPath);
             GitCommitKnowledge(root, targetFullPath, "update");
         }
 
-        var (afterEntry, _) = GetOrBuildKnowledgeGraph(knowledgeDir, refresh: true);
-        var validation = BuildValidationPayload(afterEntry.Bundle, afterEntry.Graph, 25, targetRelPath);
+        var (afterEntry, _) = GetOrBuildKnowledgeGraph(knowledgeDir, refresh: false);
+        var validation = BuildValidationPayload(afterEntry, 25, targetRelPath);
         return JsonSerializer.Serialize(new
         {
             ok = true,
@@ -303,7 +303,7 @@ public sealed partial class NotesStorage
             return JsonSerializer.Serialize(new { ok = true, operation = "delete", status = "NO_CHANGES", path = resolvedPath }, JsonOptions);
 
         File.Delete(fullPath);
-        InvalidateKnowledgeTagIndex(root);
+        InvalidateKnowledgeTagIndex(root, resolvedPath);
         GitCommitKnowledge(root, fullPath, "delete");
         return JsonSerializer.Serialize(new { ok = true, operation = "delete", path = resolvedPath }, JsonOptions);
     }
@@ -316,34 +316,20 @@ public sealed partial class NotesStorage
         if (!string.IsNullOrWhiteSpace(pathOrId))
         {
             var normalized = NormalizeKnowledgePathInput(pathOrId);
-            var candidate = Path.Combine(knowledgeDir, normalized.Replace('/', Path.DirectorySeparatorChar));
-            if (File.Exists(candidate))
-                return normalized;
-
-            if (!normalized.EndsWith(".md", StringComparison.OrdinalIgnoreCase))
-            {
-                var withMd = normalized + ".md";
-                if (File.Exists(Path.Combine(knowledgeDir, withMd.Replace('/', Path.DirectorySeparatorChar))))
-                    return withMd;
-                var readmeCandidate = normalized.TrimEnd('/') + "/README.md";
-                if (File.Exists(Path.Combine(knowledgeDir, readmeCandidate.Replace('/', Path.DirectorySeparatorChar))))
-                    return readmeCandidate;
-            }
-
             if (Directory.Exists(knowledgeDir))
             {
                 var (entry, _) = GetOrBuildKnowledgeGraph(knowledgeDir, refresh: false);
-                var needle = pathOrId.Trim();
-                var matches = entry.Graph.Nodes.Values
-                    .OfType<BundleNode.Concept>()
-                    .Select(c => c.Item)
-                    .Where(c => MatchesByIdentifierExtension(c, needle))
-                    .ToArray();
-                if (matches.Length == 1)
-                    return matches[0].Id.ToRelativeFilePath();
-                if (matches.Length > 1)
+
+                var fileHit = OkfBundleGraph.tryFindFileInIndex(normalized, entry.FileIndex);
+                if (fileHit is not null)
+                    return fileHit.Value;
+
+                var resolution = OkfBundleGraph.resolveConceptRef(FSharpOption<string>.None, pathOrId.Trim(), entry.FileIndex);
+                if (resolution is ConceptRefResolution.Resolved resolved)
+                    return resolved.Item.Id.ToRelativeFilePath();
+                if (resolution is ConceptRefResolution.Ambiguous ambiguous)
                 {
-                    var paths = string.Join(", ", matches.Select(m => m.Id.ToRelativeFilePath()).Take(5));
+                    var paths = string.Join(", ", ambiguous.Item.Select(m => m.Id.ToRelativeFilePath()).Take(5));
                     throw new ArgumentException($"Ambiguous concept identifier '{pathOrId}' matched multiple nodes: {paths}. Specify path or where.");
                 }
             }
@@ -401,33 +387,12 @@ public sealed partial class NotesStorage
         throw new ArgumentException("Either path/id or where is required.");
     }
 
-    private static bool MatchesByIdentifierExtension(ConceptNodeData concept, string needle)
-    {
-        if (concept.Extensions is null)
-            return false;
-
-        var typeKey = concept.Kind.WireValue.Trim().ToLowerInvariant();
-        if (concept.Extensions.TryGetValue(typeKey, out var typeIdObj)
-            && typeIdObj is string typeIdStr
-            && string.Equals(typeIdStr.Trim(), needle, StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
-        if (concept.Extensions.TryGetValue("aliases", out var aliasesObj)
-            && AsStringList(aliasesObj).Any(a => string.Equals(a, needle, StringComparison.OrdinalIgnoreCase)))
-        {
-            return true;
-        }
-
-        return false;
-    }
-
     private string ResolvePathForNewConcept(
         ConceptAddRequest request,
         string typeName,
         IReadOnlyDictionary<string, object?> fields,
-        Graph<BundleNodeId, BundleNode, BundleEdge>? graph)
+        Graph<BundleNodeId, BundleNode, BundleEdge>? graph,
+        Graph<FileIndexNodeId, FileIndexNode, FileIndexEdge>? fileIndex)
     {
         if (!string.IsNullOrWhiteSpace(request.Path))
         {
@@ -464,7 +429,7 @@ public sealed partial class NotesStorage
                 && patObj is string pattern
                 && !string.IsNullOrWhiteSpace(pattern))
             {
-                var resolved = ExpandTemplatePathPattern(pattern.Trim(), slug, fields, graph);
+                var resolved = ExpandTemplatePathPattern(pattern.Trim(), typeLower, slug, fields, fileIndex);
                 if (!string.IsNullOrWhiteSpace(resolved))
                     return ValidateKnowledgeRelativePath(resolved.EndsWith(".md", StringComparison.OrdinalIgnoreCase) ? resolved : resolved + ".md");
             }
@@ -475,9 +440,10 @@ public sealed partial class NotesStorage
 
     private static string? ExpandTemplatePathPattern(
         string pattern,
+        string sourceTypeKey,
         string slug,
         IReadOnlyDictionary<string, object?> fields,
-        Graph<BundleNodeId, BundleNode, BundleEdge> graph)
+        Graph<FileIndexNodeId, FileIndexNode, FileIndexEdge>? fileIndex)
     {
         var missing = false;
         var expanded = TemplateTokenRegex.Replace(pattern, match =>
@@ -488,15 +454,21 @@ public sealed partial class NotesStorage
 
             if (string.Equals(key, "parent_dir", StringComparison.OrdinalIgnoreCase))
             {
-                if (fields.TryGetValue("parent", out var pVal) && pVal is string pStr && !string.IsNullOrWhiteSpace(pStr))
+                if (fields.TryGetValue("parent", out var pVal) && pVal is string pStr && !string.IsNullOrWhiteSpace(pStr)
+                    && fileIndex is not null)
                 {
-                    var parentNode = graph.Nodes.Values
-                        .OfType<BundleNode.Concept>()
-                        .Select(n => n.Item)
-                        .FirstOrDefault(c => MatchesByIdentifierExtension(c, pStr.Trim()));
-                    if (parentNode is not null)
+                    var res = OkfBundleGraph.resolveConceptRef(
+                        string.IsNullOrWhiteSpace(sourceTypeKey) ? FSharpOption<string>.None : FSharpOption<string>.Some(sourceTypeKey),
+                        pStr.Trim(),
+                        fileIndex);
+                    if (res is ConceptRefResolution.Resolved resolved)
                     {
-                        return Path.GetDirectoryName(parentNode.Id.ToRelativeFilePath())?.Replace('\\', '/') ?? "";
+                        return Path.GetDirectoryName(resolved.Item.Id.ToRelativeFilePath())?.Replace('\\', '/') ?? "";
+                    }
+                    if (res is ConceptRefResolution.Ambiguous ambiguous)
+                    {
+                        var paths = string.Join(", ", ambiguous.Item.Select(m => m.Id.ToRelativeFilePath()).Take(5));
+                        throw new ArgumentException($"Ambiguous parent identifier '{pStr}' matched multiple nodes: {paths}. Specify parent path.");
                     }
                 }
                 missing = true;

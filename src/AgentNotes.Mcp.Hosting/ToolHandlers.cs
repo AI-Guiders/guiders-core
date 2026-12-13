@@ -439,7 +439,10 @@ public sealed class ToolHandlers
         var validate = ToolArgs.GetBoolOrDefault(args, "validate", false);
         var includeWarnings = ToolArgs.GetBoolOrDefault(args, "include_warnings", false);
         var limit = ToolArgs.GetIntOrDefault(args, "limit", 200, 1, 500);
-        var where = ToolArgs.OptionalStringMap(args, "where");
+        JsonElement? whereJson = args.TryGetValue("where", out var whereEl)
+            && whereEl.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined)
+            ? whereEl
+            : null;
         var includeFields = ToolArgs.GetBoolOrDefault(args, "include_fields", false);
         return _storage.ListKnowledgeFiles(
             knowledgePath,
@@ -461,8 +464,9 @@ public sealed class ToolHandlers
             validate,
             includeWarnings,
             limit,
-            where,
-            includeFields);
+            where: null,
+            includeFields: includeFields,
+            whereJson: whereJson);
     }
 
     private string RecallKnowledge(IReadOnlyDictionary<string, JsonElement> args)

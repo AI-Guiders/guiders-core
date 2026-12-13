@@ -348,7 +348,7 @@ public static class ToolCatalog
         new()
         {
             Name = "kb_list",
-            Description = "Проекция графа OKF по узлам и связям в knowledge/. Поддерживает произвольный фильтр where: { field: value } (напр. { state: \"active\", parent: \"guiders-federation\" }), стандартные фильтры (type, domain, world, contour, layer, scope, project, status, trust, epistemic, edge_kind, connected_to, subdir, query) и validate=true.",
+            Description = "Проекция графа OKF по узлам и связям в knowledge/. Поддерживает булев фильтр where (and/or/not, операторы eq/neq/in/not_in/contains/exists по любым YAML-полям, tag и связям connected_to/edge_kind, а также плоский { state: \"active\", parent: \"...\" }), стандартные фильтры (type, domain, world, contour, layer, scope, project, status, trust, epistemic, edge_kind, connected_to, subdir, query) и validate=true.",
             InputSchema = Schema(new
             {
                 type = "object",
@@ -358,7 +358,7 @@ public static class ToolCatalog
                     knowledge_root_id = new { type = "string", description = "id корня из [knowledge.roots] или [[knowledge.read_only]]." },
                     subdir = new { type = "string", description = "Подкаталог внутри knowledge/ (пусто = весь knowledge/, '.' = только корневые hub-файлы)." },
                     type = new { type = "string", description = "Тип концепта OKF." },
-                    where = new { type = "object", description = "Произвольный фильтр по полям frontmatter/extensions (key -> value)." },
+                    where = new { type = "object", description = "Булев фильтр по полям frontmatter/extensions и связям: { field: value | { eq, neq, in, not_in, contains, exists }, and: [...], or: [...], not: {...}, tag, connected_to, edge_kind }." },
                     include_fields = new { type = "boolean", description = "true — включить все fields (extensions) в элементы выдачи (default false)." },
                     domain = new { type = "string", description = "Домен (domain:, idea.domain или dod.domain)." },
                     world = new { type = "string", description = "Мир или world.subworld." },
