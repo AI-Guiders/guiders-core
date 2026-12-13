@@ -374,7 +374,8 @@ public static class ToolCatalog
                     query = new { type = "string", description = "Подстрока по id, title и description концепта." },
                     validate = new { type = "boolean", description = "true — добавить отчёт валидации OKF (ошибки + граф + контуры)." },
                     include_warnings = new { type = "boolean", description = "true — включить старые предупреждения W* при validate=true (default false)." },
-                    limit = new { type = "integer", description = "Максимум записей при выборке (1–500, default 200)." }
+                    limit = new { type = "integer", description = "Максимум записей при выборке (1–500, default 200)." },
+                    allowed_roots = new { type = "array", items = new { type = "string" }, description = "Ограничение поиска (CDP facet injects)." }
                 },
                 required = Array.Empty<string>()
             })

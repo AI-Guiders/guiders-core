@@ -445,6 +445,7 @@ public sealed class ToolHandlers
             ? whereEl
             : null;
         var includeFields = ToolArgs.GetBoolOrDefault(args, "include_fields", false);
+        var allowedRoots = ToolArgs.OptionalStringArray(args, "allowed_roots");
         return _storage.ListKnowledgeFiles(
             knowledgePath,
             subdir,
@@ -467,7 +468,8 @@ public sealed class ToolHandlers
             limit,
             where: null,
             includeFields: includeFields,
-            whereJson: whereJson);
+            whereJson: whereJson,
+            allowedRoots: allowedRoots);
     }
 
     private string RecallKnowledge(IReadOnlyDictionary<string, JsonElement> args)

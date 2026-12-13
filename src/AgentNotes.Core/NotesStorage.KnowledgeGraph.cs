@@ -722,7 +722,8 @@ public sealed partial class NotesStorage
         int limit,
         IReadOnlyDictionary<string, string>? where = null,
         bool includeFields = false,
-        JsonElement? whereJson = null)
+        JsonElement? whereJson = null,
+        IReadOnlyList<string>? allowedRoots = null)
     {
         var clampedLimit = Math.Clamp(limit, 1, 500);
         var parsedWhereFilter = ConceptFilterParser.ParseOptional(whereJson)
@@ -859,7 +860,15 @@ public sealed partial class NotesStorage
                 ToNonEmptyOption(query),
                 graph);
 
-            var projected = concepts
+            IEnumerable<ConceptNodeData> scopedConcepts = concepts;
+            if (hubOnly)
+                scopedConcepts = scopedConcepts.Where(c => !c.Id.Value.Contains('/'));
+            if (allowedRoots is { Count: > 0 })
+                scopedConcepts = scopedConcepts.Where(c => IsUnderAllowedRoots(c.Id.ToRelativeFilePath(), allowedRoots));
+
+            var scopedList = scopedConcepts as IReadOnlyList<ConceptNodeData> ?? scopedConcepts.ToArray();
+
+            var projected = scopedList
                 .Take(clampedLimit)
                 .Select(c =>
                 {
@@ -896,9 +905,9 @@ public sealed partial class NotesStorage
                 path = searchDir,
                 cache = cacheState,
                 typed = true,
-                total = concepts.Length,
+                total = scopedList.Count,
                 returned = projected.Length,
-                hub = false,
+                hub = hubOnly,
                 files = projected,
                 validation = validationObj
             }, JsonOptions);
@@ -940,6 +949,7 @@ public sealed partial class NotesStorage
                     project = conceptData?.Atlas.Project?.Value
                 };
             })
+            .Where(item => allowedRoots is not { Count: > 0 } || IsUnderAllowedRoots(item.path, allowedRoots))
             .ToArray();
 
         var validationSummary = validate ? BuildValidationPayload(entry, clampedLimit, includeWarnings: includeWarnings) : null;
@@ -952,6 +962,30 @@ public sealed partial class NotesStorage
             hub = hubOnly,
             validation = validationSummary
         }, JsonOptions);
+    }
+
+    private static bool IsUnderAllowedRoots(string relativePath, IReadOnlyList<string> allowedRoots)
+    {
+        var rel = relativePath.Replace('\\', '/').TrimStart('/');
+        foreach (var rawRoot in allowedRoots)
+        {
+            if (string.IsNullOrWhiteSpace(rawRoot))
+                continue;
+            var root = rawRoot.Replace('\\', '/').Trim().TrimStart('/');
+            while (root.StartsWith("./", StringComparison.Ordinal))
+                root = root[2..];
+            root = root.Trim('/');
+            if (root is ".")
+            {
+                if (rel.Length > 0 && !rel.Contains('/'))
+                    return true;
+                continue;
+            }
+            if (rel.Equals(root, StringComparison.OrdinalIgnoreCase)
+                || rel.StartsWith(root + "/", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
     }
 
     internal object? TryBuildConceptGraphSummary(string knowledgeDir, string filePath)

@@ -469,7 +469,8 @@ public sealed partial class NotesStorage
         int limit = 200,
         IReadOnlyDictionary<string, string>? where = null,
         bool includeFields = false,
-        JsonElement? whereJson = null)
+        JsonElement? whereJson = null,
+        IReadOnlyList<string>? allowedRoots = null)
     {
         var root = ResolveKnowledgeRoot(knowledgePath, knowledgeRootId);
         var knowledgeRoot = Path.Combine(root, KnowledgeDirName);
@@ -502,7 +503,8 @@ public sealed partial class NotesStorage
             limit,
             where,
             includeFields,
-            whereJson);
+            whereJson,
+            allowedRoots);
     }
 
     /// <summary><c>subdir=.</c> = knowledge-root hub files only (no recursive dump).</summary>
