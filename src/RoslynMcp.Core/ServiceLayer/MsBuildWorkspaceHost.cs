@@ -226,6 +226,16 @@ public static class MsBuildWorkspaceHost
             throw new InvalidOperationException($"failed to open solution/project: {key}");
         }
 
+        try
+        {
+            AnalyzerShadowCopies.ShadowWorkspace(workspace);
+        }
+        catch
+        {
+            workspace.Dispose();
+            throw;
+        }
+
         lock (StateLock)
         {
             var duplicate = Roots.FirstOrDefault(r => string.Equals(r.Key, key, StringComparison.OrdinalIgnoreCase));
