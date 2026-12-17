@@ -42,7 +42,7 @@ public sealed partial class NotesStorage
         return ids.Count > 0 ? ids : null;
     }
 
-    private static string ResolveCanonRootFromNotesPath(string notesPath)
+    private static string ResolveKnowledgeRootFromNotesPath(string notesPath)
     {
         var dir = Path.GetDirectoryName(notesPath);
         if (string.IsNullOrWhiteSpace(dir))
@@ -66,15 +66,15 @@ public sealed partial class NotesStorage
         if (p.Length == 0)
             return null;
 
-        var canonRoot = ResolveCanonRootFromNotesPath(notesPath);
+        var knowledgeRoot = ResolveKnowledgeRootFromNotesPath(notesPath);
 
         if (p.StartsWith("knowledge/", StringComparison.OrdinalIgnoreCase) || p.StartsWith("knowledge\\", StringComparison.OrdinalIgnoreCase))
-            return Path.GetFullPath(Path.Combine(canonRoot, p));
+            return Path.GetFullPath(Path.Combine(knowledgeRoot, p));
 
         if (p.StartsWith("./", StringComparison.Ordinal) || p.StartsWith(".\\", StringComparison.Ordinal))
-            return Path.GetFullPath(Path.Combine(canonRoot, p));
+            return Path.GetFullPath(Path.Combine(knowledgeRoot, p));
 
-        return Path.IsPathRooted(p) ? Path.GetFullPath(p) : Path.GetFullPath(Path.Combine(canonRoot, "knowledge", p));
+        return Path.IsPathRooted(p) ? Path.GetFullPath(p) : Path.GetFullPath(Path.Combine(knowledgeRoot, "knowledge", p));
     }
 
     private static MemoryArchitectureManifestData? TryLoadMemoryArchitectureManifest(string notesPath, string manifestPath)

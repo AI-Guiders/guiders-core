@@ -98,4 +98,47 @@ public static class ToolArgs
             _ => defaultValue
         };
     }
+
+    internal static Dictionary<string, object?>? OptionalObjectMap(IReadOnlyDictionary<string, JsonElement> args, string key)
+    {
+        if (!args.TryGetValue(key, out var raw) || raw.ValueKind != JsonValueKind.Object)
+            return null;
+
+        var map = new Dictionary<string, object?>(StringComparer.Ordinal);
+        foreach (var prop in raw.EnumerateObject())
+            map[prop.Name] = ConvertJsonElement(prop.Value);
+        return map.Count == 0 ? null : map;
+    }
+
+    internal static Dictionary<string, string>? OptionalStringMap(IReadOnlyDictionary<string, JsonElement> args, string key)
+    {
+        if (!args.TryGetValue(key, out var raw) || raw.ValueKind != JsonValueKind.Object)
+            return null;
+
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var prop in raw.EnumerateObject())
+        {
+            var str = prop.Value.ValueKind switch
+            {
+                JsonValueKind.String => prop.Value.GetString(),
+                JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False => prop.Value.ToString(),
+                _ => null
+            };
+            if (!string.IsNullOrWhiteSpace(str))
+                map[prop.Name.Trim()] = str.Trim();
+        }
+        return map.Count == 0 ? null : map;
+    }
+
+    private static object? ConvertJsonElement(JsonElement el) =>
+        el.ValueKind switch
+        {
+            JsonValueKind.Object => el.EnumerateObject().ToDictionary(p => p.Name, p => ConvertJsonElement(p.Value), StringComparer.Ordinal),
+            JsonValueKind.Array => el.EnumerateArray().Select(ConvertJsonElement).ToList(),
+            JsonValueKind.String => el.GetString(),
+            JsonValueKind.Number => el.TryGetInt64(out var i64) ? (object)i64 : el.GetDouble(),
+            JsonValueKind.True => true,
+            JsonValueKind.False => false,
+            _ => null
+        };
 }

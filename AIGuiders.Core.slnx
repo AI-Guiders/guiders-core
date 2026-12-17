@@ -33,6 +33,7 @@
     <Project Path="tests/Cdp.Ignite.Client.Tests/Cdp.Ignite.Client.Tests.csproj" />
     <Project Path="tests/DotNetBuildTest.Core.Tests/DotNetBuildTest.Core.Tests.csproj" />
     <Project Path="tests/DotNetWorkspace.Core.Tests/DotNetWorkspace.Core.Tests.csproj" />
+    <Project Path="tests/RoslynMcp.Tests/RoslynMcp.Tests.csproj" />
     <Project Path="tests/DotNetBuildTestParsers.Tests/DotNetBuildTestParsers.Tests.csproj" />
     <Project Path="tests/HybridCodebaseIndex.Core.Tests/HybridCodebaseIndex.Core.Tests.csproj" />
     <Project Path="tests/TerminalMcp.Core.Tests/TerminalMcp.Core.Tests.csproj" />

@@ -29,7 +29,7 @@ public static class ToolCatalog
         new()
         {
             Name = "route_context",
-            Description = "Подобрать релевантные секции из agent-notes.md по запросу и собрать компактный context-пакет (router-first). Не индексирует файлы knowledge/ — длинные playbook/kb подгружать отдельно через read_knowledge_file (напр. playbook-multi-project-context-v1.md, index-knowledge-router-v1.md). Резолв scope: active_scope (если передан) → workspace-scope-map-v1 (по workspace_path) → опционально current: в секции active-scope (легаси) → иначе встроенный fallback (door-to-singularity).",
+            Description = "Подобрать релевантные секции из agent-notes.md по запросу и собрать компактный context-пакет (router-first). Не индексирует файлы knowledge/ — концепты KB подгружать отдельно через kb_get или recall_knowledge. Резолв scope: active_scope (если передан) → workspace-scope-map-v1 (по workspace_path) → опционально current: в секции active-scope (легаси) → иначе встроенный fallback (door-to-singularity).",
             InputSchema = Schema(new
             {
                 type = "object",
@@ -77,13 +77,16 @@ public static class ToolCatalog
         new()
         {
             Name = "read_agent_notes",
-            Description = "Прочитать заметки агента. Путь hot-файла: primary knowledge root из --config → {корень}/agent-notes.md; иначе workspace_path/.cascade-ide/agent-notes.md. Возвращает содержимое или пустую строку.",
+            Description = "По умолчанию — тот же hot slice, что read_hot_context (L0 + scope), не весь agent-notes.md. full=true — весь файл (только diff/миграция). section_id — одна секция. Путь hot-файла: primary knowledge root из --config.",
             InputSchema = Schema(new
             {
                 type = "object",
                 properties = new
                 {
-                    workspace_path = new { type = "string", description = "Каталог workspace (тот же, что при записи)." }
+                    workspace_path = new { type = "string", description = "Каталог workspace (тот же, что при записи)." },
+                    active_scope = new { type = "string", description = "Опционально, как у read_hot_context." },
+                    section_id = new { type = "string", description = "Опционально: одна секция по id." },
+                    full = new { type = "boolean", description = "true — весь agent-notes.md (редко; риск переполнения контекста)." }
                 },
                 required = new[] { "workspace_path" }
             })
@@ -248,122 +251,131 @@ public static class ToolCatalog
         },
         new()
         {
-            Name = "write_knowledge_file",
-            Description = "Записать файл в каталог knowledge/ (полная замена). История — через git commit (ADR-027), .revisions не пишутся; запись поверх незакоммиченных внешних правок отклоняется. Запись только в primary; read-only roots (knowledge_root_id=group) отклоняются. Shorter rewrite of an existing file requires allow_shrink=true (same policy as cdp_buffer set_text) — prefer append/upsert for surgical edits.",
+            Name = "kb_add",
+            Description = "Создать новую сущность (концепт OKF) в графе KB: type, title, произвольные поля fields (в YAML frontmatter) и опциональное body. Путь задаётся через path, dir (+ slug) или берётся из Template с path_pattern. Сериализация через OKF AST + автокоммит в git (ADR-027).",
             InputSchema = Schema(new
             {
                 type = "object",
                 properties = new
                 {
-                    knowledge_path = new { type = "string", description = "Корень репозитория knowledge (каталог с подпапкой knowledge/). Опционально: primary из --config. Не задавать вместе с knowledge_root_id." },
-                    knowledge_root_id = new { type = "string", description = "Опционально. id из [knowledge.roots] или [[knowledge.read_only]] (напр. group). Чтение — любой корень; запись — только primary (user)." },
-                    file_path = new { type = "string", description = "Относительный путь внутри knowledge/, например kb-music-acoustics-v1.md (без '..' и без абсолютного пути)." },
-                    content = new { type = "string", description = "Полное содержимое файла." },
-                    allow_shrink = new { type = "boolean", description = "Required when new body is shorter than existing file (intentional full rewrite). Default false." }
+                    type = new { type = "string", description = "Тип концепта OKF (напр. Project | Idea | ADR | Runbook | Checklist | Map | Readme | Note | KB)." },
+                    title = new { type = "string", description = "Заголовок концепта." },
+                    description = new { type = "string", description = "Краткое описание." },
+                    status = new { type = "string", description = "OKF-статус карточки: draft (default) | stable | deprecated." },
+                    tags = new { type = "array", items = new { type = "string" }, description = "Теги OKF." },
+                    fields = new { type = "object", description = "Произвольные поля frontmatter профиля (напр. project, parent, state, scope, contour, goals, non_goals, links, ...)." },
+                    body = new { type = "string", description = "Опциональный Markdown-текст ниже frontmatter." },
+                    path = new { type = "string", description = "Явный относительный путь внутри knowledge/ (напр. work/projects/.../README.md)." },
+                    dir = new { type = "string", description = "Каталог внутри knowledge/ (если path не задан; имя берётся из slug)." },
+                    slug = new { type = "string", description = "Опциональный slug имени файла (если не задан path)." },
+                    knowledge_path = new { type = "string", description = "Корень репозитория knowledge (опционально: primary из --config)." },
+                    knowledge_root_id = new { type = "string", description = "id корня из [knowledge.roots] (запись только в primary)." }
                 },
-                required = new[] { "file_path", "content" }
+                required = new[] { "type", "title" }
             })
         },
         new()
         {
-            Name = "append_knowledge_file",
-            Description = "Добавить блок в конец файла в knowledge/ без перезаписи. История — через git commit (ADR-027), .revisions не пишутся.",
+            Name = "kb_get",
+            Description = "Прочитать сущность графа KB по path, id или фильтру where (напр. { project: \"cascade-ide\" }). mode=outline (default): полный frontmatter (включая все fields) + секции + входящие/исходящие связи графа; mode=full: текст; mode=slice|path|mermaid: графовый запрос; section: конкретная секция.",
             InputSchema = Schema(new
             {
                 type = "object",
                 properties = new
                 {
-                    knowledge_path = new { type = "string", description = "Корень репозитория knowledge (каталог с подпапкой knowledge/). Опционально: primary из --config. Не задавать вместе с knowledge_root_id." },
-                    knowledge_root_id = new { type = "string", description = "Опционально. id из [knowledge.roots] или [[knowledge.read_only]] (напр. group). Чтение — любой корень; запись — только primary (user)." },
-                    file_path = new { type = "string", description = "Относительный путь внутри knowledge/." },
-                    content = new { type = "string", description = "Текст для добавления в конец файла (перед ним при необходимости добавляется перевод строки)." }
-                },
-                required = new[] { "file_path", "content" }
-            })
-        },
-        new()
-        {
-            Name = "upsert_knowledge_section",
-            Description = "Вставить или обновить секцию в файле knowledge/ по section_id (маркеры <!-- section:ID --> ... <!-- /section:ID -->). Дубли/битая разметка → REJECTED. История — через git commit (ADR-027), .revisions не пишутся.",
-            InputSchema = Schema(new
-            {
-                type = "object",
-                properties = new
-                {
-                    knowledge_path = new { type = "string", description = "Корень репозитория knowledge (каталог с подпапкой knowledge/). Опционально: primary из --config. Не задавать вместе с knowledge_root_id." },
-                    knowledge_root_id = new { type = "string", description = "Опционально. id из [knowledge.roots] или [[knowledge.read_only]] (напр. group). Чтение — любой корень; запись — только primary (user)." },
-                    file_path = new { type = "string", description = "Относительный путь внутри knowledge/, например index-knowledge-router-v1.md." },
-                    section_id = new { type = "string", description = "Стабильный ID секции (A-Za-z0-9._-)." },
-                    content = new { type = "string", description = "Новое содержимое секции." }
-                },
-                required = new[] { "file_path", "section_id", "content" }
-            })
-        },
-        new()
-        {
-            Name = "delete_knowledge_file",
-            Description = "Удалить файл из каталога knowledge/. file_path — относительный путь (без '..'). Если файла нет — NO_CHANGES.",
-            InputSchema = Schema(new
-            {
-                type = "object",
-                properties = new
-                {
-                    knowledge_path = new { type = "string", description = "Корень репозитория knowledge (каталог с подпапкой knowledge/). Опционально: primary из --config. Не задавать вместе с knowledge_root_id." },
-                    knowledge_root_id = new { type = "string", description = "Опционально. id из [knowledge.roots] или [[knowledge.read_only]] (напр. group). Чтение — любой корень; запись — только primary (user)." },
-                    file_path = new { type = "string", description = "Относительный путь внутри knowledge/, например mcp-test-irl.md." }
-                },
-                required = new[] { "file_path" }
-            })
-        },
-        new()
-        {
-            Name = "delete_knowledge_section",
-            Description = "Удалить секцию из файла knowledge/ по section_id (блок между <!-- section:ID --> и <!-- /section:ID -->). Если секции нет — NO_CHANGES.",
-            InputSchema = Schema(new
-            {
-                type = "object",
-                properties = new
-                {
-                    knowledge_path = new { type = "string", description = "Корень репозитория knowledge (каталог с подпапкой knowledge/). Опционально: primary из --config. Не задавать вместе с knowledge_root_id." },
-                    knowledge_root_id = new { type = "string", description = "Опционально. id из [knowledge.roots] или [[knowledge.read_only]] (напр. group). Чтение — любой корень; запись — только primary (user)." },
-                    file_path = new { type = "string", description = "Относительный путь внутри knowledge/." },
-                    section_id = new { type = "string", description = "ID секции для удаления (A-Za-z0-9._-)." }
-                },
-                required = new[] { "file_path", "section_id" }
-            })
-        },
-        new()
-        {
-            Name = "read_knowledge_file",
-            Description = "Прочитать файл из knowledge/. mode=full (по умолчанию): текст или offset/limit. mode=outline: JSON TOC (section_ids + preview; preferred meta|summary) без полного дампа. Корень: knowledge_path / knowledge_root_id / primary. Длинные playbook — сначала outline, потом точечный full.",
-            InputSchema = Schema(new
-            {
-                type = "object",
-                properties = new
-                {
-                    knowledge_path = new { type = "string", description = "Корень репозитория knowledge (каталог с подпапкой knowledge/). Опционально: primary из --config. Не задавать вместе с knowledge_root_id." },
-                    knowledge_root_id = new { type = "string", description = "Опционально. id из [knowledge.roots] или [[knowledge.read_only]] (напр. group). Чтение — любой корень; запись — только primary (user)." },
-                    file_path = new { type = "string", description = "Относительный путь внутри knowledge/, например kb-music-theory-fundamentals-v1.md." },
-                    mode = new { type = "string", description = "Опционально. full (default) | outline. outline игнорирует offset/limit." },
+                    path = new { type = "string", description = "Относительный путь внутри knowledge/ (или идентификатор/алиас концепта)." },
+                    id = new { type = "string", description = "Concept ID или идентификатор концепта." },
+                    where = new { type = "object", description = "Фильтр для однозначного поиска узла в графе (напр. { project: \"cascade-ide\" } или { type: \"Project\", aliases: \"CIDE\" })." },
+                    mode = new { type = "string", description = "outline (default) | full | slice | path | mermaid." },
+                    section = new { type = "string", description = "Извлечь конкретную секцию по <!-- section:id --> или заголовку." },
+                    target = new { type = "string", description = "Целевой путь/Concept ID для mode=path." },
+                    hops = new { type = "integer", description = "Глубина окрестности для mode=slice|mermaid (1–4, default 1)." },
                     preview_lines = new { type = "integer", description = "Только mode=outline: строк превью на секцию (1–40, default 5)." },
-                    offset = new { type = "integer", description = "Опционально (mode=full). Номер первой возвращаемой строки, нумерация с 1. Без offset и limit — весь файл." },
-                    limit = new { type = "integer", description = "Опционально (mode=full). Максимум строк в ответе (после offset). 0 = пусто. Без limit — до конца файла." }
+                    offset = new { type = "integer", description = "Только mode=full: 1-based стартовая строка." },
+                    limit = new { type = "integer", description = "Максимум строк (mode=full) или элементов (mode=slice, 1–500)." },
+                    knowledge_path = new { type = "string", description = "Корень репозитория knowledge (опционально)." },
+                    knowledge_root_id = new { type = "string", description = "id корня (напр. group, user)." }
                 },
-                required = new[] { "file_path" }
+                required = Array.Empty<string>()
             })
         },
         new()
         {
-            Name = "list_knowledge_files",
-            Description = "Список файлов в каталоге knowledge/ (без .revisions). Опционально subdir — подкаталог (например work). Возвращает path, size_bytes, modified_utc.",
+            Name = "kb_update",
+            Description = "Точечно обновить сущность KB по path/id/where: изменить поля frontmatter (set, add, remove), обновить/удалить секцию тела (section_id/section_content/delete_section), append_body или перенести (move_to) через OKF AST round-trip + git commit (ADR-027).",
             InputSchema = Schema(new
             {
                 type = "object",
                 properties = new
                 {
-                    knowledge_path = new { type = "string", description = "Корень репозитория knowledge (каталог с подпапкой knowledge/). Опционально: primary из --config. Не задавать вместе с knowledge_root_id." },
-                    knowledge_root_id = new { type = "string", description = "Опционально. id из [knowledge.roots] или [[knowledge.read_only]] (напр. group). Чтение — любой корень; запись — только primary (user)." },
-                    subdir = new { type = "string", description = "Подкаталог внутри knowledge/ (пусто = весь knowledge/). Например work." }
+                    path = new { type = "string", description = "Относительный путь внутри knowledge/." },
+                    id = new { type = "string", description = "Concept ID или идентификатор концепта." },
+                    where = new { type = "object", description = "Поиск узла по полям графа (напр. { project: \"cascade-ide\" })." },
+                    set = new { type = "object", description = "Установить/заменить поля frontmatter или extensions." },
+                    add = new { type = "object", description = "Добавить значения в списки или ключи в словари frontmatter." },
+                    remove = new { type = "object", description = "Удалить значения из списков или ключи из словарей (null удаляет весь ключ)." },
+                    section_id = new { type = "string", description = "ID секции <!-- section:ID --> для обновления или удаления." },
+                    section_content = new { type = "string", description = "Новое содержимое секции (если delete_section=false)." },
+                    delete_section = new { type = "boolean", description = "true — удалить секцию section_id." },
+                    append_body = new { type = "string", description = "Добавить блок текста в конец тела без перезаписи." },
+                    body = new { type = "string", description = "Замена тела Markdown ниже frontmatter." },
+                    move_to = new { type = "string", description = "Новый относительный путь внутри knowledge/ для переноса сущности." },
+                    knowledge_path = new { type = "string", description = "Корень репозитория knowledge (опционально)." },
+                    knowledge_root_id = new { type = "string", description = "id корня (запись только в primary)." }
+                },
+                required = Array.Empty<string>()
+            })
+        },
+        new()
+        {
+            Name = "kb_delete",
+            Description = "Удалить сущность KB по path/id/where. По умолчанию (force=false) запрещает удаление, если на узел ссылаются другие узлы графа. История сохраняется в git (ADR-027).",
+            InputSchema = Schema(new
+            {
+                type = "object",
+                properties = new
+                {
+                    path = new { type = "string", description = "Относительный путь внутри knowledge/." },
+                    id = new { type = "string", description = "Concept ID или идентификатор концепта." },
+                    where = new { type = "object", description = "Поиск узла по полям графа." },
+                    force = new { type = "boolean", description = "true — удалить даже при наличии входящих ссылок в графе (default false)." },
+                    knowledge_path = new { type = "string", description = "Корень репозитория knowledge (опционально)." },
+                    knowledge_root_id = new { type = "string", description = "id корня (запись только в primary)." }
+                },
+                required = Array.Empty<string>()
+            })
+        },
+        new()
+        {
+            Name = "kb_list",
+            Description = "Проекция графа OKF по узлам и связям в knowledge/. Поддерживает булев фильтр where (and/or/not, операторы eq/neq/in/not_in/contains/exists по любым YAML-полям, tag и связям connected_to/edge_kind, а также плоский { state: \"active\", parent: \"...\" }), стандартные фильтры (type, domain, world, contour, layer, scope, project, status, trust, epistemic, edge_kind, connected_to, subdir, query) и validate=true.",
+            InputSchema = Schema(new
+            {
+                type = "object",
+                properties = new
+                {
+                    knowledge_path = new { type = "string", description = "Корень репозитория knowledge (опционально: primary из --config)." },
+                    knowledge_root_id = new { type = "string", description = "id корня из [knowledge.roots] или [[knowledge.read_only]]." },
+                    subdir = new { type = "string", description = "Подкаталог внутри knowledge/ (пусто = весь knowledge/, '.' = только корневые hub-файлы)." },
+                    type = new { type = "string", description = "Тип концепта OKF." },
+                    where = new { type = "object", description = "Булев фильтр по полям frontmatter/extensions и связям: { field: value | { eq, neq, in, not_in, contains, exists }, and: [...], or: [...], not: {...}, tag, connected_to, edge_kind }." },
+                    include_fields = new { type = "boolean", description = "true — включить все fields (extensions) в элементы выдачи (default false)." },
+                    domain = new { type = "string", description = "Домен (domain:, idea.domain или dod.domain)." },
+                    world = new { type = "string", description = "Мир или world.subworld." },
+                    contour = new { type = "string", description = "Контур: u | u-human | u-ai | g | o." },
+                    layer = new { type = "string", description = "Слой памяти: hot-stub | l1 | on-demand." },
+                    scope = new { type = "string", description = "Скоуп." },
+                    project = new { type = "string", description = "Проект из frontmatter project:." },
+                    status = new { type = "string", description = "Статус OKF: stable | draft | deprecated." },
+                    trust = new { type = "string", description = "Уровень доверия: unverified | machine-confirmed | human-reviewed." },
+                    epistemic = new { type = "string", description = "Эпистемическая основа: fact | inference | hypothesis | synthesis." },
+                    edge_kind = new { type = "string", description = "Концепты с ребром вида: Parent | Implementation | Supersedes | DependsOn | MarkdownLink | RelatedWorld | SourceResource." },
+                    connected_to = new { type = "string", description = "Concept ID или внешний URI, с которым связан узел." },
+                    query = new { type = "string", description = "Подстрока по id, title и description концепта." },
+                    validate = new { type = "boolean", description = "true — добавить отчёт валидации OKF (ошибки + граф + контуры)." },
+                    include_warnings = new { type = "boolean", description = "true — включить старые предупреждения W* при validate=true (default false)." },
+                    limit = new { type = "integer", description = "Максимум записей при выборке (1–500, default 200)." },
+                    allowed_roots = new { type = "array", items = new { type = "string" }, description = "Ограничение поиска (CDP facet injects)." }
                 },
                 required = Array.Empty<string>()
             })
@@ -371,7 +383,7 @@ public static class ToolCatalog
         new()
         {
             Name = "recall_knowledge",
-            Description = "Unified KB recall — auto picks corpus (tags/search) then hot notes. Prefer this over search_agent_notes / bare knowledge_tags.",
+            Description = "Unified KB recall — auto picks corpus (tags/search) then hot notes. Prefer this over search_agent_notes.",
             InputSchema = Schema(new
             {
                 type = "object",
@@ -386,32 +398,6 @@ public static class ToolCatalog
                     workspace_path = new { type = "string", description = "Hot layer only; optional when primary root from --config." }
                 },
                 required = new[] { "query" }
-            })
-        },
-        new()
-        {
-            Name = "knowledge_tags",
-            Description = "CORPUS — tags/search over knowledge/; prefer recall_knowledge for agents. mode=inventory|lookup|explain|resolve|aliases|search. Federated (CDP-ADR-0210). active_scope/primary_project_id rank work/projects/*. Playbook: playbook-kb-topic-hashtags-v1.",
-            InputSchema = Schema(new
-            {
-                type = "object",
-                properties = new
-                {
-                    knowledge_path = new { type = "string", description = "Корень репозитория knowledge (каталог с подпапкой knowledge/). Опционально: primary из --config. Не задавать вместе с knowledge_root_id." },
-                    knowledge_root_id = new { type = "string", description = "Опционально. id из [knowledge.roots] или [[knowledge.read_only]] (напр. group)." },
-                    subdir = new { type = "string", description = "Опционально: подкаталог внутри knowledge/. Пусто = federated corpus (весь knowledge/)." },
-                    mode = new { type = "string", description = "inventory | lookup | explain | resolve | aliases | search | auto (default)." },
-                    tag = new { type = "string", description = "Тема/роль: adcm или #adcm. Синоним query для точного тега." },
-                    query = new { type = "string", description = "Тег, NL/alias-фраза или substring (mode=search)." },
-                    active_scope = new { type = "string", description = "Scope-first rank: door-to-singularity | portal | … (boost work/projects/<scope>/)." },
-                    primary_project_id = new { type = "string", description = "Опционально: [PRIMARY:project-id] — boost work/projects/<scope>/<id>/." },
-                    scope_only = new { type = "boolean", description = "true — только пути scope/primary; false (default) — весь corpus с rank bias." },
-                    ssot_only = new { type = "boolean", description = "Только hits с #ssot (lookup/explain)." },
-                    include_related = new { type = "boolean", description = "Co-occurrence related topics (default true)." },
-                    refresh = new { type = "boolean", description = "Принудительно пересобрать кэш индекса." },
-                    limit = new { type = "integer", description = "Макс. тегов/hits/aliases. 1–500, default 50." }
-                },
-                required = Array.Empty<string>()
             })
         },
         new()
@@ -503,27 +489,6 @@ public static class ToolCatalog
                     claim = new { type = "string", description = "Опционально: текст claim/гипотезы для аудита." }
                 },
                 required = new[] { "delta_radius" }
-            })
-        },
-        new()
-        {
-            Name = "knowledge_graph",
-            Description = "OKF-граф и валидация бандла knowledge/: mode=validate (OKF + циклы + изоляция контуров) | slice (k-hop окрестность вокруг concept_id) | path (кратчайший путь concept_id → target_id) | mermaid (схема окрестности).",
-            InputSchema = Schema(new
-            {
-                type = "object",
-                properties = new
-                {
-                    knowledge_path = new { type = "string", description = "Корень репозитория knowledge (каталог с подпапкой knowledge/). Опционально: primary из --config." },
-                    knowledge_root_id = new { type = "string", description = "Опционально. id из [knowledge.roots] или [[knowledge.read_only]]." },
-                    mode = new { type = "string", description = "validate (default) | slice | path | mermaid." },
-                    concept_id = new { type = "string", description = "Concept ID (например adr/028-okf-native-sources-sharpyaml-markdig); обязателен для slice/path/mermaid." },
-                    target_id = new { type = "string", description = "Целевой Concept ID для mode=path." },
-                    hops = new { type = "integer", description = "Глубина окрестности для slice/mermaid (1–4, default 1)." },
-                    limit = new { type = "integer", description = "Максимум элементов в ответе (1–500, default 100)." },
-                    refresh = new { type = "boolean", description = "Принудительно пересобрать кэш графа." }
-                },
-                required = Array.Empty<string>()
             })
         }
         ];

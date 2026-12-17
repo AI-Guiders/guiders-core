@@ -21,6 +21,9 @@ type AtlasProfileDto() =
     member val World: string | null = null with get, set
     member val Subworld: string | null = null with get, set
     member val RelatedWorlds: obj | null = null with get, set
+    member val Domain: string | null = null with get, set
+    member val Dod: obj | null = null with get, set
+    member val Idea: obj | null = null with get, set
     member val Language: string | null = null with get, set
     member val Epistemic: obj | null = null with get, set
     member val Sections: obj | null = null with get, set
@@ -30,6 +33,7 @@ type AtlasProfileDto() =
     member val Transfer: obj | null = null with get, set
     member val Routing: obj | null = null with get, set
     member val DependsOn: obj | null = null with get, set
+    member val Implementations: obj | null = null with get, set
 
 /// <summary>Visibility and sovereignty contour of a concept (ADR 026 §3).</summary>
 [<RequireQualifiedAccess>]
@@ -94,6 +98,13 @@ type MemoryLayer =
     | OnDemand
     | Custom of string
 
+    member this.WireValue =
+        match this with
+        | HotStub -> "hot-stub"
+        | L1 -> "l1"
+        | OnDemand -> "on-demand"
+        | Custom other -> other
+
 [<RequireQualifiedAccess>]
 module MemoryLayer =
 
@@ -115,6 +126,28 @@ type EpistemicBasis =
     | Hypothesis
     | Synthesis
     | Custom of string
+
+    member this.WireValue =
+        match this with
+        | Fact -> "fact"
+        | Inference -> "inference"
+        | Hypothesis -> "hypothesis"
+        | Synthesis -> "synthesis"
+        | Custom other -> other
+
+[<RequireQualifiedAccess>]
+module EpistemicBasis =
+
+    let parse (raw: string | null) : EpistemicBasis option =
+        if String.IsNullOrWhiteSpace raw then
+            None
+        else
+            match raw.Trim().ToLowerInvariant() with
+            | "fact" | "факт" -> Some EpistemicBasis.Fact
+            | "inference" -> Some EpistemicBasis.Inference
+            | "hypothesis" -> Some EpistemicBasis.Hypothesis
+            | "synthesis" -> Some EpistemicBasis.Synthesis
+            | other -> Some(EpistemicBasis.Custom other)
 
 /// <summary>Confidence level of an epistemic claim.</summary>
 [<RequireQualifiedAccess>]
@@ -168,6 +201,85 @@ type WorldRef =
         | _ -> this.World
 
 [<RequireQualifiedAccess>]
+module WorldRef =
+
+    let parse (raw: string | null) : WorldRef option =
+        if String.IsNullOrWhiteSpace raw then
+            None
+        else
+            let trimmed = raw.Trim()
+            match trimmed.IndexOf('.') with
+            | idx when idx > 0 && idx < trimmed.Length - 1 ->
+                Some
+                    { World = trimmed.Substring(0, idx).Trim()
+                      Subworld = Some(trimmed.Substring(idx + 1).Trim()) }
+            | _ ->
+                Some
+                    { World = trimmed
+                      Subworld = None }
+
+    let matches (query: WorldRef) (target: WorldRef) : bool =
+        String.Equals(query.World, target.World, StringComparison.OrdinalIgnoreCase)
+        && match query.Subworld with
+           | None -> true
+           | Some qsw ->
+               match target.Subworld with
+               | Some tsw -> String.Equals(qsw, tsw, StringComparison.OrdinalIgnoreCase)
+               | None -> false
+
+/// <summary>Algebraic concept kind parsed from OKF frontmatter <c>type:</c>.</summary>
+[<RequireQualifiedAccess>]
+type ConceptKind =
+    | Idea
+    | Adr
+    | Kb
+    | KnowledgeCard
+    | Note
+    | Template
+    | Index
+    | Metric
+    | AttestedComputation
+    | Custom of string
+
+    member this.WireValue =
+        match this with
+        | Idea -> "Idea"
+        | Adr -> "ADR"
+        | Kb -> "KB"
+        | KnowledgeCard -> "Knowledge Card"
+        | Note -> "Note"
+        | Template -> "Template"
+        | Index -> "Index"
+        | Metric -> "Metric"
+        | AttestedComputation -> "Attested Computation"
+        | Custom other -> other
+
+[<RequireQualifiedAccess>]
+module ConceptKind =
+
+    let parse (raw: string | null) : ConceptKind option =
+        if String.IsNullOrWhiteSpace raw then
+            None
+        else
+            let trimmed = raw.Trim()
+            match trimmed.ToLowerInvariant() with
+            | "idea" -> Some ConceptKind.Idea
+            | "adr" -> Some ConceptKind.Adr
+            | "kb" -> Some ConceptKind.Kb
+            | "knowledge card" | "knowledge-card" | "knowledgebase" -> Some ConceptKind.KnowledgeCard
+            | "note" -> Some ConceptKind.Note
+            | "template" -> Some ConceptKind.Template
+            | "index" -> Some ConceptKind.Index
+            | "metric" -> Some ConceptKind.Metric
+            | "attested computation" -> Some ConceptKind.AttestedComputation
+            | _ -> Some(ConceptKind.Custom trimmed)
+
+    let equals (a: ConceptKind) (b: ConceptKind) : bool =
+        match a, b with
+        | ConceptKind.Custom x, ConceptKind.Custom y -> String.Equals(x, y, StringComparison.OrdinalIgnoreCase)
+        | _ -> a = b
+
+[<RequireQualifiedAccess>]
 module private AtlasProfileParser =
 
     let nonEmpty (raw: string | null) : string option =
@@ -198,13 +310,45 @@ module private AtlasProfileParser =
             |> Map.ofList
         | _ -> Map.empty
 
+    let parseUriRef (raw: string) : Uri option =
+        nonEmpty raw
+        |> Option.bind (fun trimmed ->
+            match Uri.TryCreate(trimmed, UriKind.RelativeOrAbsolute) with
+            | true, uri -> Some uri
+            | false, _ -> None)
+
+    let asUriRefs (raw: obj | null) : Uri list =
+        asStringList raw |> List.choose parseUriRef
+
+    let asImplementationUris (raw: obj | null) : Uri list =
+        match raw with
+        | :? IEnumerable as seqObj when not (raw :? string) ->
+            seqObj
+            |> Seq.cast<obj>
+            |> Seq.choose (fun item ->
+                match item with
+                | null -> None
+                | :? string as s -> parseUriRef s
+                | other ->
+                    asStringMap other
+                    |> Map.tryFind "path"
+                    |> Option.bind (fun v -> parseUriRef (string v)))
+            |> Seq.toList
+        | _ -> []
+
     let parseBasis (raw: string) : EpistemicBasis =
-        match raw.Trim().ToLowerInvariant() with
-        | "fact" | "факт" -> EpistemicBasis.Fact
-        | "inference" -> EpistemicBasis.Inference
-        | "hypothesis" -> EpistemicBasis.Hypothesis
-        | "synthesis" -> EpistemicBasis.Synthesis
-        | other -> EpistemicBasis.Custom other
+        EpistemicBasis.parse raw |> Option.defaultValue(EpistemicBasis.Custom raw)
+
+    let resolveDomain (dto: AtlasProfileDto) : string option =
+        nonEmpty dto.Domain
+        |> Option.orElseWith (fun () ->
+            asStringMap dto.Idea
+            |> Map.tryFind "domain"
+            |> Option.bind (fun v -> nonEmpty (string v)))
+        |> Option.orElseWith (fun () ->
+            asStringMap dto.Dod
+            |> Map.tryFind "domain"
+            |> Option.bind (fun v -> nonEmpty (string v)))
 
     let parseConfidence (raw: string) : ConfidenceLevel =
         match raw.Trim().ToLowerInvariant() with
@@ -267,14 +411,16 @@ type AtlasProfile =
       Contour: Contour option
       Layer: MemoryLayer option
       World: WorldRef option
-      RelatedWorlds: string list
+      RelatedWorlds: WorldRef list
+      Domain: string option
       Language: string option
       Epistemic: EpistemicClaim option
       Sections: SectionId list
-      Supersedes: string list
-      SupersededBy: string list
+      Supersedes: Uri list
+      SupersededBy: Uri list
       Transfer: TransferPolicy option
-      DependsOn: string list
+      DependsOn: Uri list
+      Implementations: Uri list
       HasSpeechSituation: bool }
 
     member this.ScopeOrNull: string | null =
@@ -299,6 +445,7 @@ type AtlasProfile =
           Layer = None
           World = None
           RelatedWorlds = []
+          Domain = None
           Language = None
           Epistemic = None
           Sections = []
@@ -306,6 +453,7 @@ type AtlasProfile =
           SupersededBy = []
           Transfer = None
           DependsOn = []
+          Implementations = []
           HasSpeechSituation = false }
 
     /// <summary>Convert a YAML-bound <see cref="AtlasProfileDto"/> into a strict immutable <see cref="AtlasProfile"/>.</summary>
@@ -326,14 +474,16 @@ type AtlasProfile =
               Contour = Contour.parse dto.Contour
               Layer = MemoryLayer.parse dto.Layer
               World = world
-              RelatedWorlds = AtlasProfileParser.asStringList dto.RelatedWorlds
+              RelatedWorlds = AtlasProfileParser.asStringList dto.RelatedWorlds |> List.choose WorldRef.parse
+              Domain = AtlasProfileParser.resolveDomain dto
               Language = AtlasProfileParser.nonEmpty dto.Language
               Epistemic = AtlasProfileParser.parseEpistemic dto.Epistemic
               Sections = AtlasProfileParser.asStringList dto.Sections |> List.map SectionId
-              Supersedes = AtlasProfileParser.asStringList dto.Supersedes
-              SupersededBy = AtlasProfileParser.asStringList dto.SupersededBy
+              Supersedes = AtlasProfileParser.asUriRefs dto.Supersedes
+              SupersededBy = AtlasProfileParser.asUriRefs dto.SupersededBy
               Transfer = AtlasProfileParser.parseTransfer dto.Transfer
-              DependsOn = AtlasProfileParser.asStringList dto.DependsOn
+              DependsOn = AtlasProfileParser.asUriRefs dto.DependsOn
+              Implementations = AtlasProfileParser.asImplementationUris dto.Implementations
               HasSpeechSituation = not (isNull dto.SpeechSituation) }
 
     /// <summary>Read and parse the Atlas profile directly from an OKF <see cref="ConceptDocument"/>.</summary>

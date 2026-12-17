@@ -158,13 +158,65 @@ public sealed partial class NotesStorage
         return Path.Combine(root, KnowledgeDirName, relative);
     }
 
-    public string ReadKnowledgeFile(string? knowledgePath, string filePath, int? firstLine1Based = null, int? maxLineCount = null, string? knowledgeRootId = null)
+    public string ReadKnowledgeFile(
+        string? knowledgePath,
+        string filePath,
+        int? firstLine1Based = null,
+        int? maxLineCount = null,
+        string? knowledgeRootId = null,
+        string? section = null)
     {
         var fullPath = GetKnowledgeFilePath(knowledgePath, filePath, knowledgeRootId);
         if (!File.Exists(fullPath)) return "";
         var full = File.ReadAllText(fullPath, Encoding.UTF8);
+
+        if (!string.IsNullOrWhiteSpace(section))
+            return ReadKnowledgeSection(filePath, full, section.Trim());
+
         if (firstLine1Based is null && maxLineCount is null) return full;
         return SliceTextByLines(full, firstLine1Based ?? 1, maxLineCount);
+    }
+
+    private string ReadKnowledgeSection(string filePath, string full, string sectionKey)
+    {
+        var blocks = SectionMarkup.EnumerateCompleteBlocks(full);
+        if (blocks.Count > 0)
+        {
+            var hit = blocks.FirstOrDefault(b => string.Equals(b.Id, sectionKey, StringComparison.OrdinalIgnoreCase));
+            if (hit is not null)
+                return hit.Content;
+        }
+
+        var doc = _conceptReader.Read(full);
+        var outline = doc.ExtractOutline();
+        var headingIdx = -1;
+        for (var i = 0; i < outline.Sections.Count; i++)
+        {
+            var h = outline.Sections[i];
+            if (string.Equals(h.Id, sectionKey, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(h.Title, sectionKey, StringComparison.OrdinalIgnoreCase))
+            {
+                headingIdx = i;
+                break;
+            }
+        }
+
+        if (headingIdx >= 0)
+        {
+            var heading = outline.Sections[headingIdx];
+            var nextHeading = outline.Sections
+                .Skip(headingIdx + 1)
+                .FirstOrDefault(s => s.Level <= heading.Level);
+            var endLine = nextHeading is not null
+                ? nextHeading.StartLine1Based - 1
+                : SplitToLines(full).Length;
+            return SliceTextByLines(full, heading.StartLine1Based, endLine - heading.StartLine1Based + 1).TrimEnd();
+        }
+
+        var available = blocks.Count > 0
+            ? blocks.Select(b => b.Id).Distinct(StringComparer.Ordinal)
+            : outline.Sections.Select(h => h.Id);
+        throw new ArgumentException($"Section '{sectionKey}' not found in '{filePath}'. Available: {string.Join(", ", available)}");
     }
 
     /// <summary>
@@ -173,7 +225,9 @@ public sealed partial class NotesStorage
     /// </summary>
     public string OutlineKnowledgeFile(string? knowledgePath, string filePath, int previewLines = 5, string? knowledgeRootId = null)
     {
-        var fullPath = GetKnowledgeFilePath(knowledgePath, filePath, knowledgeRootId);
+        var root = ResolveKnowledgeRoot(knowledgePath, knowledgeRootId);
+        var knowledgeDir = Path.GetFullPath(Path.Combine(root, KnowledgeDirName));
+        var fullPath = GetKnowledgeFilePathFromRoot(root, filePath);
         if (!File.Exists(fullPath))
         {
             return JsonSerializer.Serialize(new
@@ -189,6 +243,44 @@ public sealed partial class NotesStorage
 
         var full = File.ReadAllText(fullPath, Encoding.UTF8);
         var previewCap = Math.Clamp(previewLines, 1, 40);
+
+        object? frontmatterSummary = null;
+        string? frontmatterError = null;
+        ConceptDocument? okfDoc = null;
+        try
+        {
+            okfDoc = _conceptReader.Read(full);
+            if (okfDoc.Frontmatter is not null)
+            {
+                var fmMap = new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["type"] = okfDoc.Frontmatter.Type,
+                    ["title"] = okfDoc.Frontmatter.Title,
+                    ["description"] = okfDoc.Frontmatter.Description,
+                    ["status"] = okfDoc.Frontmatter.Status,
+                    ["superseded_by"] = okfDoc.Frontmatter.SupersededBy,
+                    ["stale_after"] = okfDoc.Frontmatter.StaleAfter,
+                    ["tags"] = okfDoc.Frontmatter.Tags,
+                    ["trust"] = okfDoc.GetTrustTier().ToString(),
+                };
+                if (okfDoc.Frontmatter.Extensions is not null)
+                {
+                    foreach (var kv in okfDoc.Frontmatter.Extensions)
+                    {
+                        if (!fmMap.ContainsKey(kv.Key))
+                            fmMap[kv.Key] = NormalizeYamlForJson(kv.Value);
+                    }
+                }
+                frontmatterSummary = fmMap;
+            }
+        }
+        catch (Exception ex)
+        {
+            frontmatterError = ex.Message;
+        }
+
+        var graphSummary = TryBuildConceptGraphSummary(knowledgeDir, filePath);
+
         var blocks = SectionMarkup.EnumerateCompleteBlocks(full);
         if (blocks.Count > 0)
         {
@@ -223,14 +315,33 @@ public sealed partial class NotesStorage
                 mode = "outline",
                 file_path = filePath,
                 ok = true,
+                frontmatter = frontmatterSummary,
+                frontmatter_error = frontmatterError,
                 section_ids = sectionIds,
                 preferred,
                 sections,
                 has_section_markers = true,
+                graph = graphSummary,
             }, JsonOptions);
         }
 
-        var okfDoc = _conceptReader.Read(full);
+        if (okfDoc is null)
+        {
+            return JsonSerializer.Serialize(new
+            {
+                mode = "outline",
+                file_path = filePath,
+                ok = true,
+                frontmatter = (object?)null,
+                frontmatter_error = frontmatterError,
+                section_ids = Array.Empty<string>(),
+                preferred = (object?)null,
+                sections = Array.Empty<object>(),
+                has_section_markers = false,
+                graph = graphSummary,
+            }, JsonOptions);
+        }
+
         var outline = okfDoc.ExtractOutline();
         var headingSections = outline.Sections;
         var headingIds = headingSections.Select(h => h.Id).ToArray();
@@ -252,28 +363,46 @@ public sealed partial class NotesStorage
             };
         }).ToArray();
 
-        object? frontmatterSummary = okfDoc.Frontmatter is null
-            ? null
-            : new
-            {
-                type = okfDoc.Frontmatter.Type,
-                title = okfDoc.Frontmatter.Title,
-                description = okfDoc.Frontmatter.Description,
-                status = okfDoc.Frontmatter.Status,
-                tags = okfDoc.Frontmatter.Tags,
-            };
-
         return JsonSerializer.Serialize(new
         {
             mode = "outline",
             file_path = filePath,
             ok = true,
             frontmatter = frontmatterSummary,
+            frontmatter_error = frontmatterError,
             section_ids = headingIds,
             preferred = frontmatterSummary,
             sections = mdSections,
             has_section_markers = false,
+            graph = graphSummary,
         }, JsonOptions);
+    }
+
+    internal static object? NormalizeYamlForJson(object? value)
+    {
+        if (value is null)
+            return null;
+        if (value is string or bool or int or long or double or float or decimal)
+            return value;
+        if (value is System.Collections.IDictionary dict)
+        {
+            var res = new Dictionary<string, object?>(StringComparer.Ordinal);
+            foreach (System.Collections.DictionaryEntry entry in dict)
+            {
+                var k = entry.Key?.ToString();
+                if (!string.IsNullOrWhiteSpace(k))
+                    res[k] = NormalizeYamlForJson(entry.Value);
+            }
+            return res;
+        }
+        if (value is System.Collections.IEnumerable seq)
+        {
+            var list = new List<object?>();
+            foreach (var item in seq)
+                list.Add(NormalizeYamlForJson(item));
+            return list;
+        }
+        return value.ToString();
     }
 
     /// <summary>Return a substring of <paramref name="text"/> by line numbers. <paramref name="firstLine1Based"/> is 1-based. <paramref name="maxLineCount"/>: null = to EOF, 0 = empty, N = at most N lines.</summary>
@@ -296,7 +425,52 @@ public sealed partial class NotesStorage
     private static string[] SplitToLines(string text) =>
         text.Split(new[] { "\r\n", "\n", "\r" }, StringSplitOptions.None);
 
-    public string ListKnowledgeFiles(string? knowledgePath, string? subdir, string? knowledgeRootId = null)
+    public string ListKnowledgeFiles(string? knowledgePath, string? subdir, string? knowledgeRootId = null) =>
+        ListKnowledgeFiles(
+            knowledgePath,
+            subdir,
+            knowledgeRootId,
+            type: null,
+            domain: null,
+            world: null,
+            contour: null,
+            layer: null,
+            scope: null,
+            project: null,
+            status: null,
+            trust: null,
+            epistemic: null,
+            edgeKind: null,
+            connectedTo: null,
+            query: null,
+            validate: false,
+            includeWarnings: false,
+            limit: 200);
+
+    public string ListKnowledgeFiles(
+        string? knowledgePath,
+        string? subdir,
+        string? knowledgeRootId,
+        string? type = null,
+        string? domain = null,
+        string? world = null,
+        string? contour = null,
+        string? layer = null,
+        string? scope = null,
+        string? project = null,
+        string? status = null,
+        string? trust = null,
+        string? epistemic = null,
+        string? edgeKind = null,
+        string? connectedTo = null,
+        string? query = null,
+        bool validate = false,
+        bool includeWarnings = false,
+        int limit = 200,
+        IReadOnlyDictionary<string, string>? where = null,
+        bool includeFields = false,
+        JsonElement? whereJson = null,
+        IReadOnlyList<string>? allowedRoots = null)
     {
         var root = ResolveKnowledgeRoot(knowledgePath, knowledgeRootId);
         var knowledgeRoot = Path.Combine(root, KnowledgeDirName);
@@ -306,20 +480,31 @@ public sealed partial class NotesStorage
             : Path.Combine(knowledgeRoot, ValidateKnowledgeRelativePath(subdir.Trim().Replace('\\', '/')));
         if (!Directory.Exists(searchDir))
             return JsonSerializer.Serialize(new { path = searchDir, files = Array.Empty<object>(), total = 0 }, JsonOptions);
-        // subdir=. = knowledge-root hub files only (SHOWCASE.md, index-*.md) — not recursive worlds dump.
-        var option = hubOnly ? SearchOption.TopDirectoryOnly : SearchOption.AllDirectories;
-        var baseLen = knowledgeRoot.Length;
-        var files = Directory.GetFiles(searchDir, "*", option)
-            .Where(p => !p.Contains(RevisionsDirName, StringComparison.Ordinal))
-            .Select(p =>
-            {
-                var rel = p.Substring(baseLen).TrimStart(Path.DirectorySeparatorChar).Replace('\\', '/');
-                var info = new FileInfo(p);
-                return new { path = rel, size_bytes = info.Length, modified_utc = info.LastWriteTimeUtc.ToString("O") };
-            })
-            .OrderBy(x => x.path, StringComparer.Ordinal)
-            .ToArray();
-        return JsonSerializer.Serialize(new { path = searchDir, files, total = files.Length, hub = hubOnly }, JsonOptions);
+        return ListTypedKnowledgeFiles(
+            knowledgeRoot,
+            searchDir,
+            subdir,
+            hubOnly,
+            type,
+            domain,
+            world,
+            contour,
+            layer,
+            scope,
+            project,
+            status,
+            trust,
+            epistemic,
+            edgeKind,
+            connectedTo,
+            query,
+            validate,
+            includeWarnings,
+            limit,
+            where,
+            includeFields,
+            whereJson,
+            allowedRoots);
     }
 
     /// <summary><c>subdir=.</c> = knowledge-root hub files only (no recursive dump).</summary>
@@ -391,11 +576,11 @@ public sealed partial class NotesStorage
             scopeOnly);
     }
 
-    private void InvalidateKnowledgeTagIndex(string repoRoot)
+    private void InvalidateKnowledgeTagIndex(string repoRoot, params string[] changedRelativePaths)
     {
         var knowledgeDir = Path.Combine(repoRoot, KnowledgeDirName);
         KnowledgeTagIndex.Invalidate(knowledgeDir);
-        InvalidateKnowledgeGraphCache(knowledgeDir);
+        InvalidateKnowledgeGraphCache(knowledgeDir, changedRelativePaths);
     }
 
     private static readonly JsonSerializerOptions JsonOptions = AigJson.Indented;
@@ -422,7 +607,7 @@ public sealed partial class NotesStorage
         if (!string.IsNullOrWhiteSpace(dir))
             Directory.CreateDirectory(dir);
         File.WriteAllText(fullPath, content, Utf8NoBom);
-        InvalidateKnowledgeTagIndex(root);
+        InvalidateKnowledgeTagIndex(root, filePath);
         GitCommitKnowledge(root, fullPath, $"write");
         return "OK";
     }
@@ -438,7 +623,7 @@ public sealed partial class NotesStorage
             Directory.CreateDirectory(dir);
         var separator = existing.Length > 0 && !existing.EndsWith('\n') ? "\n" : "";
         File.WriteAllText(fullPath, existing + separator + content, Utf8NoBom);
-        InvalidateKnowledgeTagIndex(root);
+        InvalidateKnowledgeTagIndex(root, filePath);
         GitCommitKnowledge(root, fullPath, "append");
         return "OK";
     }
@@ -454,7 +639,7 @@ public sealed partial class NotesStorage
         var existing = File.Exists(fullPath) ? File.ReadAllText(fullPath, Encoding.UTF8) : "";
         var next = SectionMarkup.UpsertBlock(existing, sectionId, content);
         File.WriteAllText(fullPath, next, Utf8NoBom);
-        InvalidateKnowledgeTagIndex(root);
+        InvalidateKnowledgeTagIndex(root, filePath);
         GitCommitKnowledge(root, fullPath, $"upsert section {sectionId}");
         return "OK";
     }
@@ -467,7 +652,7 @@ public sealed partial class NotesStorage
         if (!File.Exists(fullPath))
             return "NO_CHANGES";
         File.Delete(fullPath);
-        InvalidateKnowledgeTagIndex(root);
+        InvalidateKnowledgeTagIndex(root, filePath);
         GitCommitKnowledge(root, fullPath, "delete file");
         return "OK";
     }
@@ -490,7 +675,7 @@ public sealed partial class NotesStorage
         var after = existing[(end + endMarker.Length)..].TrimStart('\r', '\n');
         var next = JoinBlocks(before, after);
         File.WriteAllText(fullPath, next, Utf8NoBom);
-        InvalidateKnowledgeTagIndex(root);
+        InvalidateKnowledgeTagIndex(root, filePath);
         GitCommitKnowledge(root, fullPath, $"delete section {sectionId}");
         return "OK";
     }
@@ -600,7 +785,7 @@ public sealed partial class NotesStorage
         if (!string.IsNullOrWhiteSpace(dir))
             Directory.CreateDirectory(dir);
         File.WriteAllText(fullPath, normalized, Utf8NoBom);
-        InvalidateKnowledgeTagIndex(root);
+        InvalidateKnowledgeTagIndex(root, filePath);
         GitCommitKnowledge(root, fullPath, "normalize sections");
         return "OK";
     }

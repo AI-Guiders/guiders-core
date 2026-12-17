@@ -34,7 +34,7 @@ public sealed partial class NotesStorage
         }
         catch (ArgumentException)
         {
-            // Canon cannot be resolved — no alias file (e.g. misconfigured env in edge cases).
+            // Knowledge root cannot be resolved — no alias file (e.g. misconfigured env in edge cases).
         }
         catch (IOException)
         {
@@ -49,10 +49,10 @@ public sealed partial class NotesStorage
         if (!Directory.Exists(projectsRoot))
             return;
 
-        string[] scopeDirs;
+        IEnumerable<string> markdownFiles;
         try
         {
-            scopeDirs = Directory.GetDirectories(projectsRoot);
+            markdownFiles = Directory.EnumerateFiles(projectsRoot, "*.md", SearchOption.AllDirectories);
         }
         catch
         {
@@ -61,53 +61,52 @@ public sealed partial class NotesStorage
 
         var scopeCards = new List<(string Scope, string Project, IReadOnlyList<string> Aliases, bool IsScopeHub)>();
 
-        foreach (var scopeDir in scopeDirs)
+        foreach (var file in markdownFiles)
         {
-            var dirScopeName = Path.GetFileName(scopeDir).Trim().ToLowerInvariant();
+            var rel = Path.GetRelativePath(projectsRoot, file).Replace('\\', '/');
+            var segments = rel.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            if (segments.Length < 2)
+                continue;
+
+            var dirScopeName = segments[0].Trim().ToLowerInvariant();
             if (dirScopeName.Length == 0 || dirScopeName.StartsWith('_'))
                 continue;
 
-            string[] projectDirs;
+            string text;
             try
             {
-                projectDirs = Directory.GetDirectories(scopeDir);
+                text = File.ReadAllText(file, Encoding.UTF8);
             }
             catch
             {
                 continue;
             }
 
-            foreach (var projectDir in projectDirs)
-            {
-                var readme = Path.Combine(projectDir, "README.md");
-                if (!File.Exists(readme))
-                    continue;
+            if (!ConceptFormatReader.Default.TryReadFrontmatter(text, out var fm) || fm is null)
+                continue;
 
-                string text;
-                try
-                {
-                    text = File.ReadAllText(readme, Encoding.UTF8);
-                }
-                catch
-                {
-                    continue;
-                }
+            var kind = ConceptKindModule.parse(fm.Type);
+            var isProject = kind is not null && kind.Value is ConceptKind.Custom c
+                && (string.Equals(c.Item, "Project", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(c.Item, "Project Card", StringComparison.OrdinalIgnoreCase));
+            if (!isProject)
+                continue;
 
-                if (!ConceptFormatReader.Default.TryReadFrontmatter(text, out var fm) || fm is null)
-                    continue;
+            var atlas = AtlasProfile.FromDto(fm.GetExtension<AtlasProfileDto>());
+            var scope = (atlas.ScopeOrNull ?? dirScopeName).Trim().ToLowerInvariant();
+            if (scope.Length == 0)
+                continue;
 
-                var atlas = AtlasProfile.FromDto(fm.GetExtension<AtlasProfileDto>());
-                var scope = (atlas.ScopeOrNull ?? dirScopeName).Trim().ToLowerInvariant();
-                if (scope.Length == 0)
-                    continue;
+            var project = (atlas.ProjectOrNull ?? Path.GetFileNameWithoutExtension(file)).Trim().ToLowerInvariant();
+            var aliases = atlas.AliasList;
+            var hasParent = fm.Extensions is not null
+                && fm.Extensions.TryGetValue("parent", out var parentVal)
+                && parentVal is string ps
+                && !string.IsNullOrWhiteSpace(ps);
+            var isHub = !hasParent
+                && string.Equals(project, scope, StringComparison.OrdinalIgnoreCase);
 
-                var project = (atlas.ProjectOrNull ?? Path.GetFileName(projectDir)).Trim().ToLowerInvariant();
-                var aliases = atlas.AliasList;
-                var isHub = string.Equals(project, scope, StringComparison.OrdinalIgnoreCase)
-                    || projectDirs.Length == 1;
-
-                scopeCards.Add((scope, project, aliases, isHub));
-            }
+            scopeCards.Add((scope, project, aliases, isHub));
         }
 
         // Non-hub project cards first, then scope-hub cards so hub aliases (e.g. DTS, CP, PTL, HRV) win for scope resolution.
@@ -196,7 +195,7 @@ public sealed partial class NotesStorage
 
     private static string? TryResolveScopeFromWorkspaceMap(string workspacePath, IReadOnlyDictionary<string, string> sections)
     {
-        // Machine-local map under canon is the single source of truth (KB ADR 026, M3).
+        // Machine-local map under knowledge root is the single source of truth (KB ADR 026, M3).
         // Legacy hot-section maps (workspace-scope-map-v1 / scope-map-v1) are no longer read.
         var fromFile = TryLoadWorkspaceScopeMapFromWorkLocal();
         var mapContent = fromFile;

@@ -33,7 +33,7 @@ public static class GitHelper
     /// <summary>True when the file has uncommitted changes (staged or working tree).</summary>
     public static bool IsFileDirty(string repoRoot, string relativePath)
     {
-        var (exit, output) = Run(repoRoot, "status", "--porcelain", "--", relativePath.Replace('\\', '/'));
+        var (exit, output) = RunStdOutOnly(repoRoot, "status", "--porcelain", "--", relativePath.Replace('\\', '/'));
         return exit == 0 && output.Trim().Length > 0;
     }
 
@@ -99,13 +99,18 @@ public static class GitHelper
         return null;
     }
 
+    private static (int exitCode, string output) RunStdOutOnly(string workingDir, params string[] arguments)
+    {
+        return Run(workingDir, arguments, timeoutMs: 15_000, includeStderr: false);
+    }
+
     private static (int exitCode, string output) Run(string workingDir, params string[] arguments)
     {
         var timeoutMs = arguments.Length > 0 && arguments[0] == "push" ? 60_000 : 15_000;
-        return Run(workingDir, arguments, timeoutMs);
+        return Run(workingDir, arguments, timeoutMs, includeStderr: true);
     }
 
-    private static (int exitCode, string output) Run(string workingDir, string[] arguments, int timeoutMs)
+    private static (int exitCode, string output) Run(string workingDir, string[] arguments, int timeoutMs, bool includeStderr = true)
     {
         try
         {
@@ -137,7 +142,7 @@ public static class GitHelper
 
             var stdout = process.StandardOutput.ReadToEnd();
             var stderr = process.StandardError.ReadToEnd();
-            return (process.ExitCode, stdout + stderr);
+            return (process.ExitCode, includeStderr ? stdout + stderr : stdout);
         }
         catch (Exception ex)
         {
