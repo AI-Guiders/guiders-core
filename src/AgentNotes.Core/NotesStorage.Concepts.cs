@@ -248,11 +248,16 @@ public sealed partial class NotesStorage
 
         var targetFullPath = GetKnowledgeFilePathFromRoot(root, targetRelPath);
         var moved = !string.Equals(targetRelPath, resolvedPath, StringComparison.OrdinalIgnoreCase);
+        IReadOnlyList<MoveReferenceRewrite> pendingRewrites = [];
         if (moved)
         {
             if (File.Exists(targetFullPath))
                 throw new InvalidOperationException($"Cannot move '{resolvedPath}' to '{targetRelPath}': destination already exists.");
             EnsureGitCleanForWrite(root, targetFullPath, targetRelPath);
+            pendingRewrites = CollectMoveReferenceRewrites(knowledgeDir, resolvedPath, targetRelPath);
+            foreach (var rewrite in pendingRewrites)
+                EnsureGitCleanForWrite(root, GetKnowledgeFilePathFromRoot(root, rewrite.RelativePath), rewrite.RelativePath);
+            nextText = RewriteMovedBodyLinks(nextText, resolvedPath, targetRelPath);
         }
 
         var targetDir = Path.GetDirectoryName(targetFullPath);
@@ -266,6 +271,7 @@ public sealed partial class NotesStorage
             InvalidateKnowledgeTagIndex(root, resolvedPath, targetRelPath);
             GitCommitKnowledge(root, fullPath, $"move remove {resolvedPath}");
             GitCommitKnowledge(root, targetFullPath, $"move add {targetRelPath}");
+            ApplyMoveReferenceRewrites(root, pendingRewrites);
         }
         else
         {
@@ -282,6 +288,14 @@ public sealed partial class NotesStorage
             path = targetRelPath,
             previous_path = moved ? resolvedPath : null,
             id = ConceptId.Parse(targetRelPath).Value,
+            rewritten_references = moved
+                ? pendingRewrites.Select(rewrite => new
+                {
+                    path = rewrite.RelativePath,
+                    frontmatter = rewrite.FrontmatterReplacements,
+                    links = rewrite.LinkReplacements,
+                }).ToArray()
+                : null,
             validation
         }, JsonNoNullsOptions);
     }
