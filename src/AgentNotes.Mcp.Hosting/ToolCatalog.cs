@@ -206,7 +206,7 @@ public static class ToolCatalog
         new()
         {
             Name = "okf_update",
-            Description = "Patch an existing OKF v0.3 concept selected by path, id, or where: mutate frontmatter fields (set, add, remove), replace/append Markdown body or update/delete a section block, or relocate via move_to with lossless OKF AST round-trip and post-write graph validation. Relocation also rewrites stale references across the bundle (body links pointing to the moved path and bundle-root-relative frontmatter refs in other concepts, plus the moved card's own body links) and reports them in rewritten_references.",
+            Description = "Patch an existing OKF v0.3 concept selected by path, id, or where: mutate frontmatter fields (set, add, remove), replace/append Markdown body or update/delete a section block, or relocate via move_to with lossless OKF AST round-trip and post-write graph validation. Relocation also rewrites stale references across the bundle (body links pointing to the moved path and bundle-root-relative frontmatter refs in other concepts, plus the moved card's own body links) and reports them in rewritten_references. Sections can also be addressed by Markdown heading (heading param resolved via the Markdig AST: atomic replace of direct content, whole-branch delete, or insert_after_heading).",
             InputSchema = Schema(new
             {
                 type = "object",
@@ -224,6 +224,8 @@ public static class ToolCatalog
                     section_content = new { type = "string", description = "New section content (when delete_section=false)." },
                     delete_section = new { type = "boolean", description = "Delete section_id block (default false)." },
                     move_to = new { type = "string", description = "New relative path inside the bundle to move/rename the concept." },
+                    heading = new { type = "string", description = "Markdown heading slug or title for atomic section update/delete, resolved through the Markdig AST (same keys as the okf_get section read param; writes require an unambiguous match and report candidate slugs on collision). With section_content: replaces the direct content under the heading and keeps nested subsections. With delete_section: removes the whole branch (heading, content, nested subsections)." },
+                    insert_after_heading = new { type = "string", description = "Markdown heading slug or title after whose whole branch a new section is inserted; empty string appends at the end of the body. Requires section_content containing the new section's own heading line." },
                     bundle = new { type = "string", description = "Path to an OKF bundle directory or repository root (optional)." },
                     root_id = new { type = "string", description = "Configured bundle root identifier (optional)." }
                 },

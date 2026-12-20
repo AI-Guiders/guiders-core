@@ -36,6 +36,8 @@ public sealed record ConceptUpdateRequest(
     string? Body = null,
     string? AppendBody = null,
     string? MoveTo = null,
+    string? Heading = null,
+    string? InsertAfterHeading = null,
     string? KnowledgePath = null,
     string? KnowledgeRootId = null,
     JsonElement? WhereJson = null);
@@ -204,6 +206,36 @@ public sealed partial class NotesStorage
                 if (request.SectionContent is null)
                     throw new ArgumentException("section_content is required when section_id is provided (unless delete_section=true).");
                 workingText = SectionMarkup.UpsertBlock(workingText, request.SectionId, request.SectionContent);
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.Heading) || request.InsertAfterHeading is not null)
+        {
+            if (!string.IsNullOrWhiteSpace(request.SectionId))
+                throw new ArgumentException(
+                    "Use either section_id (marker blocks <!-- section:id -->) or heading/insert_after_heading (Markdown headings), not both.");
+
+            if (request.InsertAfterHeading is not null)
+            {
+                if (request.DeleteSection)
+                    throw new ArgumentException("delete_section cannot be combined with insert_after_heading.");
+                if (!string.IsNullOrWhiteSpace(request.Heading))
+                    throw new ArgumentException("Use either heading (update/delete) or insert_after_heading, not both.");
+                if (request.SectionContent is null)
+                    throw new ArgumentException("section_content is required with insert_after_heading.");
+                workingText = InsertSectionAfterHeading(workingText, request.InsertAfterHeading, request.SectionContent);
+            }
+            else if (request.DeleteSection)
+            {
+                if (request.SectionContent is not null)
+                    throw new ArgumentException("section_content must be null when delete_section=true.");
+                workingText = DeleteHeadingBranch(workingText, request.Heading!);
+            }
+            else
+            {
+                if (request.SectionContent is null)
+                    throw new ArgumentException("section_content is required with heading (unless delete_section=true).");
+                workingText = ReplaceSectionUnderHeading(workingText, request.Heading!, request.SectionContent);
             }
         }
 

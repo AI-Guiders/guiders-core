@@ -360,6 +360,13 @@ public sealed class ToolHandlers
             Body: ToolArgs.OptionalString(args, "body"),
             AppendBody: ToolArgs.OptionalString(args, "append_body"),
             MoveTo: ToolArgs.OptionalString(args, "move_to"),
+            Heading: ToolArgs.OptionalString(args, "heading"),
+            // insert_after_heading distinguishes "key present with empty value" (append at end of body)
+            // from "key absent" (not an insert operation); OptionalString collapses both to null.
+            InsertAfterHeading: args.TryGetValue("insert_after_heading", out var insertAfterEl)
+                    && insertAfterEl.ValueKind == JsonValueKind.String
+                ? (insertAfterEl.GetString() ?? "").Trim()
+                : null,
             KnowledgePath: ToolArgs.OptionalKnowledgePath(args),
             KnowledgeRootId: ToolArgs.OptionalKnowledgeRootId(args),
             WhereJson: ToolArgs.OptionalJsonElement(args, "where"));
