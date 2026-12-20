@@ -37,7 +37,8 @@ public sealed record ConceptUpdateRequest(
     string? AppendBody = null,
     string? MoveTo = null,
     string? KnowledgePath = null,
-    string? KnowledgeRootId = null);
+    string? KnowledgeRootId = null,
+    JsonElement? WhereJson = null);
 
 public sealed partial class NotesStorage
 {
@@ -54,7 +55,7 @@ public sealed partial class NotesStorage
             throw new ArgumentException("title is required.");
 
         var root = ResolveKnowledgeRootForWrite(request.KnowledgePath, request.KnowledgeRootId);
-        var knowledgeDir = Path.GetFullPath(Path.Combine(root, KnowledgeDirName));
+        var knowledgeDir = ResolveBundleDir(root);
 
         var typeTrimmed = request.Type.Trim();
         var (entry, _) = Directory.Exists(knowledgeDir)
@@ -69,7 +70,7 @@ public sealed partial class NotesStorage
         var relativePath = ResolvePathForNewConcept(request, typeTrimmed, fields, graph, entry?.FileIndex);
         var fullPath = GetKnowledgeFilePathFromRoot(root, relativePath);
         if (File.Exists(fullPath))
-            throw new InvalidOperationException($"Concept already exists at '{relativePath}'. Use kb_update to modify it.");
+            throw new InvalidOperationException($"Concept already exists at '{relativePath}'. Use okf_update to modify it.");
 
         EnsureGitCleanForWrite(root, fullPath, relativePath);
 
@@ -109,7 +110,7 @@ public sealed partial class NotesStorage
             id = ConceptId.Parse(relativePath).Value,
             type = typeTrimmed,
             validation
-        }, JsonOptions);
+        }, JsonNoNullsOptions);
     }
 
     public string GetConcept(
@@ -123,40 +124,59 @@ public sealed partial class NotesStorage
         int previewLines = 5,
         int? offset = null,
         int? limit = null,
-        string? knowledgeRootId = null)
+        string? knowledgeRootId = null,
+        JsonElement? whereJson = null,
+        bool jsonEnvelope = false)
     {
         var root = ResolveKnowledgeRoot(knowledgePath, knowledgeRootId);
-        var knowledgeDir = Path.GetFullPath(Path.Combine(root, KnowledgeDirName));
-        var resolvedPath = ResolveExistingConceptPath(knowledgeDir, pathOrId, where);
+        var knowledgeDir = ResolveBundleDir(root);
+        var resolvedPath = ResolveExistingConceptPath(knowledgeDir, pathOrId, where, whereJson);
 
         var normalizedMode = string.IsNullOrWhiteSpace(mode) ? "outline" : mode.Trim().ToLowerInvariant();
         if (normalizedMode == "outline" && string.IsNullOrWhiteSpace(section) && offset is null && limit is null)
             return OutlineKnowledgeFile(knowledgePath, resolvedPath, previewLines, knowledgeRootId);
 
-        if (normalizedMode is "slice" or "path" or "mermaid")
+        if (normalizedMode is "slice" or "path" or "mermaid" or "closure" or "dependents")
         {
             string? resolvedTarget = null;
             if (normalizedMode == "path")
                 resolvedTarget = ResolveExistingConceptPath(knowledgeDir, targetPathOrId, null);
-            return QueryKnowledgeGraph(knowledgePath, normalizedMode, resolvedPath, resolvedTarget, hops, limit ?? 100, refresh: false, knowledgeRootId);
+            return QueryKnowledgeGraph(knowledgePath, normalizedMode, resolvedPath, resolvedTarget, hops, limit ?? 200, refresh: false, knowledgeRootId);
         }
 
-        if (!string.IsNullOrWhiteSpace(section))
-            return ReadKnowledgeFile(knowledgePath, resolvedPath, knowledgeRootId: knowledgeRootId, section: section);
+        var content = !string.IsNullOrWhiteSpace(section)
+            ? ReadKnowledgeFile(knowledgePath, resolvedPath, knowledgeRootId: knowledgeRootId, section: section)
+            : ReadKnowledgeFile(knowledgePath, resolvedPath, offset, limit, knowledgeRootId);
 
-        return ReadKnowledgeFile(knowledgePath, resolvedPath, offset, limit, knowledgeRootId);
+        if (!jsonEnvelope)
+            return content;
+
+        var normPath = resolvedPath.Replace('\\', '/').TrimStart('/');
+        var conceptId = ConceptId.TryParse(normPath, out var cid) ? cid.Value : null;
+        return JsonSerializer.Serialize(new
+        {
+            ok = true,
+            mode = !string.IsNullOrWhiteSpace(section) ? "section" : "full",
+            path = normPath,
+            id = conceptId,
+            section = NormalizeNonEmpty(section),
+            offset,
+            limit,
+            content
+        }, JsonNoNullsOptions);
     }
 
     public string UpdateConcept(ConceptUpdateRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
         var root = ResolveKnowledgeRootForWrite(request.KnowledgePath, request.KnowledgeRootId);
-        var knowledgeDir = Path.GetFullPath(Path.Combine(root, KnowledgeDirName));
+        var knowledgeDir = ResolveBundleDir(root);
 
         var resolvedPath = ResolveExistingConceptPath(
             knowledgeDir,
             !string.IsNullOrWhiteSpace(request.Path) ? request.Path : request.Id,
-            request.Where);
+            request.Where,
+            request.WhereJson);
 
         var fullPath = GetKnowledgeFilePathFromRoot(root, resolvedPath);
         EnsureGitCleanForWrite(root, fullPath, resolvedPath);
@@ -263,7 +283,7 @@ public sealed partial class NotesStorage
             previous_path = moved ? resolvedPath : null,
             id = ConceptId.Parse(targetRelPath).Value,
             validation
-        }, JsonOptions);
+        }, JsonNoNullsOptions);
     }
 
     public string DeleteConcept(
@@ -271,11 +291,12 @@ public sealed partial class NotesStorage
         string? pathOrId = null,
         IReadOnlyDictionary<string, string>? where = null,
         bool force = false,
-        string? knowledgeRootId = null)
+        string? knowledgeRootId = null,
+        JsonElement? whereJson = null)
     {
         var root = ResolveKnowledgeRootForWrite(knowledgePath, knowledgeRootId);
-        var knowledgeDir = Path.GetFullPath(Path.Combine(root, KnowledgeDirName));
-        var resolvedPath = ResolveExistingConceptPath(knowledgeDir, pathOrId, where);
+        var knowledgeDir = ResolveBundleDir(root);
+        var resolvedPath = ResolveExistingConceptPath(knowledgeDir, pathOrId, where, whereJson);
         var fullPath = GetKnowledgeFilePathFromRoot(root, resolvedPath);
 
         if (!force && Directory.Exists(knowledgeDir))
@@ -286,7 +307,7 @@ public sealed partial class NotesStorage
             if (Graph.containsNode(nodeId, entry.Graph))
             {
                 var incoming = OkfBundleGraph.conceptConnections(cid, entry.Graph).Item2
-                    .Select(b => $"{b.From.AsDisplayString} --({b.Edge.Kind})-->")
+                    .Select(b => $"{b.From.AsDisplayString} --({b.Edge.Kind.WireName})-->")
                     .Distinct(StringComparer.Ordinal)
                     .Take(10)
                     .ToArray();
@@ -299,19 +320,21 @@ public sealed partial class NotesStorage
         }
 
         EnsureGitCleanForWrite(root, fullPath, resolvedPath);
+        var deletedId = ConceptId.TryParse(resolvedPath, out var delCid) ? delCid.Value : null;
         if (!File.Exists(fullPath))
-            return JsonSerializer.Serialize(new { ok = true, operation = "delete", status = "NO_CHANGES", path = resolvedPath }, JsonOptions);
+            return JsonSerializer.Serialize(new { ok = true, operation = "delete", status = "NO_CHANGES", path = resolvedPath, id = deletedId }, JsonNoNullsOptions);
 
         File.Delete(fullPath);
         InvalidateKnowledgeTagIndex(root, resolvedPath);
         GitCommitKnowledge(root, fullPath, "delete");
-        return JsonSerializer.Serialize(new { ok = true, operation = "delete", path = resolvedPath }, JsonOptions);
+        return JsonSerializer.Serialize(new { ok = true, operation = "delete", path = resolvedPath, id = deletedId }, JsonNoNullsOptions);
     }
 
     private string ResolveExistingConceptPath(
         string knowledgeDir,
         string? pathOrId,
-        IReadOnlyDictionary<string, string>? where)
+        IReadOnlyDictionary<string, string>? where,
+        JsonElement? whereJson = null)
     {
         if (!string.IsNullOrWhiteSpace(pathOrId))
         {
@@ -334,44 +357,21 @@ public sealed partial class NotesStorage
                 }
             }
 
-            throw new FileNotFoundException($"Knowledge concept not found for '{pathOrId}'.", normalized);
+            throw new FileNotFoundException($"OKF concept not found for '{pathOrId}'.", normalized);
         }
 
-        if (where is { Count: > 0 })
+        var parsedFilter = ConceptFilterParser.ParseOptional(whereJson)
+            ?? ConceptFilterParser.FromStringMap(where);
+
+        if (parsedFilter is not null)
         {
             if (!Directory.Exists(knowledgeDir))
-                throw new DirectoryNotFoundException($"Knowledge directory not found: '{knowledgeDir}'.");
+                throw new DirectoryNotFoundException($"OKF bundle directory not found: '{knowledgeDir}'.");
 
             var (entry, _) = GetOrBuildKnowledgeGraph(knowledgeDir, refresh: false);
-            var facets = new List<GraphFacet>();
-            foreach (var kv in where)
-            {
-                if (string.IsNullOrWhiteSpace(kv.Key) || string.IsNullOrWhiteSpace(kv.Value))
-                    continue;
-                var k = kv.Key.Trim();
-                var v = kv.Value.Trim();
-                if (string.Equals(k, "type", StringComparison.OrdinalIgnoreCase))
-                {
-                    var parsedKind = ConceptKindModule.parse(v);
-                    if (parsedKind is not null)
-                        facets.Add(GraphFacet.NewKind(parsedKind.Value));
-                }
-                else if (string.Equals(k, "status", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (Enum.TryParse<LifecycleStatus>(v, ignoreCase: true, out var parsedStatus))
-                        facets.Add(GraphFacet.NewStatus(parsedStatus));
-                }
-                else
-                {
-                    facets.Add(GraphFacet.NewField(k, v));
-                }
-            }
-
-            var matches = OkfBundleGraph.projectConcepts(
-                ListModule.OfSeq(facets),
-                FSharpOption<BundleNodeId>.None,
-                FSharpOption<BundleEdgeKind>.None,
-                FSharpOption<string>.None,
+            var matches = OkfBundleGraph.filterConceptsWithIndex(
+                entry.FileIndex,
+                parsedFilter,
                 FSharpOption<string>.None,
                 entry.Graph).ToArray();
 

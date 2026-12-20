@@ -103,6 +103,25 @@ type BundleEdgeKind =
     | Implementation
     | Parent
     | HasFacet
+    | Relation of fieldName: string
+
+    member this.WireName =
+        match this with
+        | MarkdownLink -> "MarkdownLink"
+        | AutoLink -> "AutoLink"
+        | FootnoteCitation -> "FootnoteCitation"
+        | SourceResource -> "SourceResource"
+        | SupersededBy -> "SupersededBy"
+        | Supersedes -> "Supersedes"
+        | ComputationRef -> "ComputationRef"
+        | ExecutorRef -> "ExecutorRef"
+        | AttesterRef -> "AttesterRef"
+        | DependsOn -> "DependsOn"
+        | RelatedWorld -> "RelatedWorld"
+        | Implementation -> "Implementation"
+        | Parent -> "Parent"
+        | HasFacet -> "HasFacet"
+        | Relation fieldName -> fieldName
 
 [<RequireQualifiedAccess>]
 module BundleEdgeKind =
@@ -112,11 +131,14 @@ module BundleEdgeKind =
         | BundleEdgeKind.HasFacet -> true
         | _ -> false
 
+    let wireName (kind: BundleEdgeKind) = kind.WireName
+
     let parse (raw: string | null) : BundleEdgeKind option =
         if String.IsNullOrWhiteSpace raw then
             None
         else
-            match raw.Trim().ToLowerInvariant().Replace("-", "").Replace("_", "") with
+            let trimmed = raw.Trim()
+            match trimmed.ToLowerInvariant().Replace("-", "").Replace("_", "") with
             | "markdownlink" | "link" -> Some BundleEdgeKind.MarkdownLink
             | "autolink" -> Some BundleEdgeKind.AutoLink
             | "footnotecitation" | "footnote" -> Some BundleEdgeKind.FootnoteCitation
@@ -131,7 +153,30 @@ module BundleEdgeKind =
             | "implementation" | "implementations" -> Some BundleEdgeKind.Implementation
             | "parent" -> Some BundleEdgeKind.Parent
             | "hasfacet" | "facet" -> Some BundleEdgeKind.HasFacet
-            | _ -> None
+            | _ ->
+                let norm = trimmed.ToLowerInvariant()
+                if norm |> Seq.forall (fun ch -> Char.IsLetterOrDigit ch || ch = '_' || ch = '-' || ch = '.') then
+                    Some(BundleEdgeKind.Relation norm)
+                else
+                    None
+
+/// <summary>Declarative sort-purity rule from <c>profile.json</c> (e.g. <c>M</c> cannot depend on <c>T</c> or <c>M-&gt;T</c>).</summary>
+type SortPurityGuard =
+    { SourceSort: string
+      ForbiddenDependencySorts: Set<string> }
+
+/// <summary>Declarative bundle profile validation rules applicable across Atlas, OSN, and custom OKF profiles.</summary>
+type BundleProfileRules =
+    { ProfileName: string option
+      SortField: string
+      SortPurityGuards: SortPurityGuard list
+      EnableAtlasContourCheck: bool }
+
+    static member Default =
+        { ProfileName = None
+          SortField = "sort"
+          SortPurityGuards = []
+          EnableAtlasContourCheck = true }
 
 /// <summary>Typed directed edge inside an OKF bundle graph.</summary>
 type BundleEdge =
@@ -170,7 +215,11 @@ type ConceptFilter =
     | Field of key: string * op: ConceptFieldOp * values: string list
     | Tag of value: string
     | ConnectedTo of target: BundleNodeId * edgeKind: BundleEdgeKind option
+    | OutgoingTo of target: BundleNodeId * edgeKind: BundleEdgeKind option
+    | IncomingFrom of source: BundleNodeId * edgeKind: BundleEdgeKind option
     | EdgeKind of BundleEdgeKind
+    | HasOutgoing of BundleEdgeKind
+    | HasIncoming of BundleEdgeKind
     | Subdir of string
     | And of ConceptFilter list
     | Or of ConceptFilter list
@@ -356,7 +405,25 @@ module OkfBundleGraph =
         Set.ofList [ "parent"; "supersedes"; "superseded_by"; "depends_on"; "implementations"; "related_worlds" ]
 
     let private semanticConceptRefFields =
-        Set.ofList [ "relates"; "relates_to"; "related"; "blocks"; "blocked_by"; "references"; "see_also" ]
+        Set.ofList
+            [ "relates"
+              "relates_to"
+              "related"
+              "blocks"
+              "blocked_by"
+              "references"
+              "see_also"
+              "proves"
+              "solves"
+              "verifies"
+              "states"
+              "sort_m"
+              "sort_t"
+              "entity"
+              "plan" ]
+
+    let private externalArtifactFields =
+        Set.ofList [ "file"; "code_ref"; "dataset"; "url"; "source_url" ]
 
     let private schemeRegex =
         System.Text.RegularExpressions.Regex(
@@ -1061,18 +1128,25 @@ module OkfBundleGraph =
                         let rootKey = keyPath.Split('.').[0]
                         if Set.contains rootKey skippedExtensionLinkPrefixes then
                             None
-                        elif Set.contains rootKey semanticConceptRefFields then
-                            let targetNode = resolveNodeRef fileIndex rel sourceTypeOpt valStr true true
+                        elif Set.contains rootKey externalArtifactFields then
+                            let targetNode =
+                                match resolveTreePath fileIndex rel valStr true true with
+                                | TreePathResult.Found(TreeHit.File(fileId, foundRel, isReserved)) ->
+                                    if foundRel.EndsWith(".md", StringComparison.OrdinalIgnoreCase) then
+                                        conceptNodeForFile fileIndex fileId foundRel isReserved
+                                    else
+                                        BundleNode.Reserved foundRel
+                                | _ -> BundleNode.External valStr
                             let edge =
-                                { Kind = BundleEdgeKind.MarkdownLink
+                                { Kind = BundleEdgeKind.Relation rootKey
                                   FieldName = Some keyPath
                                   Line = None
                                   RawTarget = valStr }
                             Some(targetNode, { From = fromId; To = nodeIdOf targetNode; Edge = edge })
-                        elif isReferenceLikeTarget valStr then
-                            let targetNode = resolveNodeRef fileIndex rel None valStr true false
+                        elif Set.contains rootKey semanticConceptRefFields then
+                            let targetNode = resolveNodeRef fileIndex rel sourceTypeOpt valStr true true
                             let edge =
-                                { Kind = BundleEdgeKind.MarkdownLink
+                                { Kind = BundleEdgeKind.Relation rootKey
                                   FieldName = Some keyPath
                                   Line = None
                                   RawTarget = valStr }
@@ -1087,6 +1161,17 @@ module OkfBundleGraph =
                                       RawTarget = valStr }
                                 Some(targetNode, { From = fromId; To = nodeIdOf targetNode; Edge = edge })
                             | _ -> None
+                        elif isReferenceLikeTarget valStr then
+                            let targetNode = resolveNodeRef fileIndex rel None valStr true false
+                            let relKind =
+                                if keyPath = "sections.nodes" then BundleEdgeKind.Relation "nodes"
+                                else BundleEdgeKind.Relation keyPath
+                            let edge =
+                                { Kind = relKind
+                                  FieldName = Some keyPath
+                                  Line = None
+                                  RawTarget = valStr }
+                            Some(targetNode, { From = fromId; To = nodeIdOf targetNode; Edge = edge })
                         else
                             None)
 
@@ -1226,8 +1311,11 @@ module OkfBundleGraph =
         |> Array.choose id
         |> buildFromPrepared bundle
 
-    /// <summary>Validate structural graph invariants: closed endpoints, no lifecycle/dependency cycles, and contour isolation.</summary>
-    let validate (graph: Graph<BundleNodeId, BundleNode, BundleEdge>) : GraphValidationResult<BundleNodeId, BundleEdge> =
+    /// <summary>Validate structural graph invariants using declarative <see cref="BundleProfileRules"/>.</summary>
+    let validateWithRules
+        (rules: BundleProfileRules)
+        (graph: Graph<BundleNodeId, BundleNode, BundleEdge>)
+        : GraphValidationResult<BundleNodeId, BundleEdge> =
         let isLifecycleCycleEdge (b: EdgeBinding<BundleNodeId, BundleEdge>) =
             match b.Edge.Kind with
             | BundleEdgeKind.SupersededBy
@@ -1237,20 +1325,60 @@ module OkfBundleGraph =
             | _ -> false
 
         let checkContourBoundary (_kind: BundleEdgeKind) (binding: EdgeBinding<BundleNodeId, BundleEdge>) (fromSort: BundleNodeSort) (toSort: BundleNodeSort) =
-            match fromSort, toSort with
-            | BundleNodeSort.PublicConcept, BundleNodeSort.PersonalConcept ->
-                Error $"Public concept '{binding.From.AsDisplayString}' references personal concept '{binding.To.AsDisplayString}'."
+            if not rules.EnableAtlasContourCheck then
+                Ok()
+            else
+                match fromSort, toSort with
+                | BundleNodeSort.PublicConcept, BundleNodeSort.PersonalConcept ->
+                    Error $"Public concept '{binding.From.AsDisplayString}' references personal concept '{binding.To.AsDisplayString}'."
+                | _ -> Ok()
+
+        let sortFieldKey =
+            if String.IsNullOrWhiteSpace rules.SortField then "sort"
+            else rules.SortField.Trim()
+
+        let extractSortOpt (_id: BundleNodeId) (nodeOpt: BundleNode option) : string option =
+            match nodeOpt with
+            | Some(BundleNode.Concept c) -> tryExtractScalarExtension c.Extensions sortFieldKey
+            | _ -> None
+
+        let checkSortPurity (kind: BundleEdgeKind) (binding: EdgeBinding<BundleNodeId, BundleEdge>) (fromSort: string) (toSort: string) =
+            match kind with
+            | BundleEdgeKind.DependsOn ->
+                let violated =
+                    rules.SortPurityGuards
+                    |> List.tryFind (fun g ->
+                        String.Equals(fromSort, g.SourceSort, StringComparison.Ordinal)
+                        && g.ForbiddenDependencySorts.Contains toSort)
+                match violated with
+                | Some _ ->
+                    Error $"Sort purity violation: '{binding.From.AsDisplayString}' (sort: {fromSort}) cannot depend on '{binding.To.AsDisplayString}' (sort: {toSort})."
+                | None -> Ok()
             | _ -> Ok()
 
-        GraphValidation.validateAll
-            [ GraphValidation.requireClosedEndpoints "OKFG001"
-              GraphValidation.forbidCycles "OKFG002" isLifecycleCycleEdge
-              GraphValidation.validateEdgeSortsWith
-                  "OKFG003"
-                  (fun _ nodeOpt -> nodeOpt |> Option.map sortOf)
-                  (fun e -> e.Kind)
-                  checkContourBoundary ]
-            graph
+        let checks =
+            [ yield GraphValidation.requireClosedEndpoints "OKFG001"
+              yield GraphValidation.forbidCycles "OKFG002" isLifecycleCycleEdge
+              if rules.EnableAtlasContourCheck then
+                  yield
+                      GraphValidation.validateEdgeSortsWith
+                          "OKFG003"
+                          (fun _ nodeOpt -> nodeOpt |> Option.map sortOf)
+                          (fun e -> e.Kind)
+                          checkContourBoundary
+              if not (List.isEmpty rules.SortPurityGuards) then
+                  yield
+                      GraphValidation.validateEdgeSortsWith
+                          "OKFG004"
+                          extractSortOpt
+                          (fun e -> e.Kind)
+                          checkSortPurity ]
+
+        GraphValidation.validateAll checks graph
+
+    /// <summary>Validate structural graph invariants: closed endpoints, no lifecycle/dependency cycles, and contour isolation.</summary>
+    let validate (graph: Graph<BundleNodeId, BundleNode, BundleEdge>) : GraphValidationResult<BundleNodeId, BundleEdge> =
+        validateWithRules BundleProfileRules.Default graph
 
     let private semanticGraph (graph: Graph<BundleNodeId, BundleNode, BundleEdge>) =
         Graph.filterEdges (fun b -> not (BundleEdgeKind.isFacetEdge b.Edge.Kind)) graph
@@ -1267,6 +1395,53 @@ module OkfBundleGraph =
             TraversalDirection.Forward
             (BundleNodeId.Concept fromId.Value)
             (BundleNodeId.Concept toId.Value)
+
+    /// <summary>
+    /// Compute the transitive DAG dependency closure (prerequisites first in topological post-order when <c>reverse = false</c>,
+    /// or downstream dependents when <c>reverse = true</c>) along the specified edge kinds
+    /// (defaults to <c>DependsOn</c>, <c>Parent</c>, and <c>Relation "nodes"</c> when <paramref name="edgeKinds"/> is empty).
+    /// </summary>
+    let dependencyClosure
+        (reverse: bool)
+        (edgeKinds: seq<BundleEdgeKind>)
+        (seedId: ConceptId)
+        (graph: Graph<BundleNodeId, BundleNode, BundleEdge>)
+        : ConceptNodeData list =
+        let allowedKinds =
+            let explicit = Set.ofSeq edgeKinds
+            if Set.isEmpty explicit then
+                Set.ofList [ BundleEdgeKind.DependsOn; BundleEdgeKind.Parent; BundleEdgeKind.Relation "nodes" ]
+            else
+                explicit
+
+        let visited = HashSet<BundleNodeId>()
+        let ordered = ResizeArray<ConceptNodeData>()
+
+        let rec dfs (curId: BundleNodeId) =
+            if visited.Add curId then
+                let neighbors =
+                    if not reverse then
+                        Graph.outBindings curId graph
+                        |> Seq.filter (fun b -> allowedKinds.Contains b.Edge.Kind)
+                        |> Seq.map (fun b -> b.To)
+                    else
+                        Graph.inBindings curId graph
+                        |> Seq.filter (fun b -> allowedKinds.Contains b.Edge.Kind)
+                        |> Seq.map (fun b -> b.From)
+                for nextId in neighbors do
+                    dfs nextId
+                match Graph.tryFindNode curId graph with
+                | Some(BundleNode.Concept c) -> ordered.Add c
+                | _ -> ()
+
+        dfs (BundleNodeId.Concept seedId.Value)
+        if reverse then
+            // For dependents: reverse post-order puts the seed first, followed by direct then transitive dependents.
+            let arr = ordered.ToArray()
+            Array.Reverse arr
+            Array.toList arr
+        else
+            Seq.toList ordered
 
     /// <summary>Incoming and outgoing semantic edges for a concept node in the bundle graph.</summary>
     let conceptConnections (conceptId: ConceptId) (graph: Graph<BundleNodeId, BundleNode, BundleEdge>) =
@@ -1588,10 +1763,52 @@ module OkfBundleGraph =
                 Seq.append matchingOut matchingIn
                 |> Seq.filter (fun id -> tryConcept id |> Option.isSome)
                 |> Set.ofSeq
+            | ConceptFilter.OutgoingTo(targetId, edgeKindOpt) ->
+                let resolvedTargetId =
+                    match targetId with
+                    | BundleNodeId.Concept raw when Option.isNone (Graph.tryFindNode targetId graph) ->
+                        match resolveConceptRef None raw lazyIndex.Value with
+                        | ConceptRefResolution.Resolved c -> BundleNodeId.Concept c.Id.Value
+                        | _ -> targetId
+                    | _ -> targetId
+                Graph.inBindings resolvedTargetId graph
+                |> Seq.filter (fun b ->
+                    not (BundleEdgeKind.isFacetEdge b.Edge.Kind)
+                    && (match edgeKindOpt with Some ek -> b.Edge.Kind = ek | None -> true))
+                |> Seq.map (fun b -> b.From)
+                |> Seq.filter (fun id -> tryConcept id |> Option.isSome)
+                |> Set.ofSeq
+            | ConceptFilter.IncomingFrom(sourceId, edgeKindOpt) ->
+                let resolvedSourceId =
+                    match sourceId with
+                    | BundleNodeId.Concept raw when Option.isNone (Graph.tryFindNode sourceId graph) ->
+                        match resolveConceptRef None raw lazyIndex.Value with
+                        | ConceptRefResolution.Resolved c -> BundleNodeId.Concept c.Id.Value
+                        | _ -> sourceId
+                    | _ -> sourceId
+                Graph.outBindings resolvedSourceId graph
+                |> Seq.filter (fun b ->
+                    not (BundleEdgeKind.isFacetEdge b.Edge.Kind)
+                    && (match edgeKindOpt with Some ek -> b.Edge.Kind = ek | None -> true))
+                |> Seq.map (fun b -> b.To)
+                |> Seq.filter (fun id -> tryConcept id |> Option.isSome)
+                |> Set.ofSeq
             | ConceptFilter.EdgeKind ek ->
                 graph.Bindings
                 |> Seq.filter (fun b -> b.Edge.Kind = ek)
                 |> Seq.collect (fun b -> [ b.From; b.To ])
+                |> Seq.filter (fun id -> tryConcept id |> Option.isSome)
+                |> Set.ofSeq
+            | ConceptFilter.HasOutgoing ek ->
+                graph.Bindings
+                |> Seq.filter (fun b -> b.Edge.Kind = ek)
+                |> Seq.map (fun b -> b.From)
+                |> Seq.filter (fun id -> tryConcept id |> Option.isSome)
+                |> Set.ofSeq
+            | ConceptFilter.HasIncoming ek ->
+                graph.Bindings
+                |> Seq.filter (fun b -> b.Edge.Kind = ek)
+                |> Seq.map (fun b -> b.To)
                 |> Seq.filter (fun id -> tryConcept id |> Option.isSome)
                 |> Set.ofSeq
             | ConceptFilter.Field(key, op, values) ->
@@ -1781,5 +1998,5 @@ module OkfBundleGraph =
 
         let opts =
             { GraphProjection.defaultMermaidOptions labelFn with
-                EdgeLabel = Some(fun b -> Some(string b.Edge.Kind)) }
+                EdgeLabel = Some(fun b -> Some b.Edge.Kind.WireName) }
         GraphProjection.toMermaid opts graph

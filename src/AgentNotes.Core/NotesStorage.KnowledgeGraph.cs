@@ -34,6 +34,7 @@ public sealed partial class NotesStorage
         public required Graph<BundleNodeId, BundleNode, BundleEdge> Graph { get; init; }
         public required Graph<FileIndexNodeId, FileIndexNode, FileIndexEdge> FileIndex { get; init; }
         public required IReadOnlyDictionary<string, CachedKnowledgeFileState> FileStates { get; init; }
+        public required LoadedBundleProfile Profile { get; init; }
         public readonly ConcurrentDictionary<string, byte> DirtyPaths = new(StringComparer.OrdinalIgnoreCase);
         public volatile bool Invalidated;
         public volatile bool ForceReparseAll;
@@ -84,7 +85,7 @@ public sealed partial class NotesStorage
         string? knowledgeRootId = null)
     {
         var root = ResolveKnowledgeRoot(knowledgePath, knowledgeRootId);
-        var knowledgeDir = Path.GetFullPath(Path.Combine(root, KnowledgeDirName));
+        var knowledgeDir = ResolveBundleDir(root);
         if (!Directory.Exists(knowledgeDir))
         {
             return JsonSerializer.Serialize(new
@@ -109,7 +110,9 @@ public sealed partial class NotesStorage
             "slice" => BuildGraphSliceJson(knowledgeDir, cacheState, graph, conceptId, clampedHops, clampedLimit),
             "path" => BuildGraphPathJson(knowledgeDir, cacheState, graph, conceptId, targetId),
             "mermaid" => BuildGraphMermaidJson(knowledgeDir, cacheState, graph, conceptId, clampedHops),
-            _ => throw new ArgumentException($"Unsupported knowledge_graph mode '{mode}'. Expected validate | slice | path | mermaid.")
+            "closure" => BuildGraphClosureJson(knowledgeDir, cacheState, graph, conceptId, reverse: false, clampedLimit),
+            "dependents" => BuildGraphClosureJson(knowledgeDir, cacheState, graph, conceptId, reverse: true, clampedLimit),
+            _ => throw new ArgumentException($"Unsupported knowledge_graph mode '{mode}'. Expected validate | slice | path | mermaid | closure | dependents.")
         };
     }
 
@@ -188,13 +191,15 @@ public sealed partial class NotesStorage
 
         var bundle = new BundleContent(knowledgeDir, bundleFiles, allFiles, allDirs);
         var built = OkfBundleGraph.buildFromPreparedWithIndex(bundle, prepared);
+        var loadedProfile = OkfBundleLocator.LoadProfileForBundle(knowledgeDir, prepared, _bundleValidator);
         var fresh = new KnowledgeGraphCacheEntry
         {
             Stamp = stamp,
             Bundle = bundle,
             Graph = built.Graph,
             FileIndex = built.FileIndex,
-            FileStates = stateMap
+            FileStates = stateMap,
+            Profile = loadedProfile
         };
         KnowledgeGraphCache[knowledgeDir] = fresh;
         return (fresh, cacheState);
@@ -321,9 +326,10 @@ public sealed partial class NotesStorage
     private CachedValidationSnapshot GetOrComputeValidation(KnowledgeGraphCacheEntry entry)
     {
         var now = DateTimeOffset.UtcNow;
+        var activeValidator = entry.Profile.Validator;
         var existing = entry.Validation;
         if (existing is not null
-            && ReferenceEquals(existing.Validator, _bundleValidator)
+            && ReferenceEquals(existing.Validator, activeValidator)
             && (now - existing.CachedAtUtc) < TimeSpan.FromMinutes(5))
         {
             return existing;
@@ -333,22 +339,24 @@ public sealed partial class NotesStorage
         {
             existing = entry.Validation;
             if (existing is not null
-                && ReferenceEquals(existing.Validator, _bundleValidator)
+                && ReferenceEquals(existing.Validator, activeValidator)
                 && (now - existing.CachedAtUtc) < TimeSpan.FromMinutes(5))
             {
                 return existing;
             }
 
-            var okfResult = _bundleValidator.Validate(entry.Bundle);
-            var graphValidation = OkfBundleGraph.validate(entry.Graph);
-            var atlasFindings = entry.Graph.Nodes.Values
-                .OfType<BundleNode.Concept>()
-                .SelectMany(c => AtlasValidation.validateContourLocation(c.Item.Id.ToRelativeFilePath(), c.Item.Atlas))
-                .ToArray();
+            var okfResult = activeValidator.Validate(entry.Bundle);
+            var graphValidation = OkfBundleGraph.validateWithRules(entry.Profile.GraphRules, entry.Graph);
+            var atlasFindings = entry.Profile.GraphRules.EnableAtlasContourCheck
+                ? entry.Graph.Nodes.Values
+                    .OfType<BundleNode.Concept>()
+                    .SelectMany(c => AtlasValidation.validateContourLocation(c.Item.Id.ToRelativeFilePath(), c.Item.Atlas))
+                    .ToArray()
+                : [];
 
             var fresh = new CachedValidationSnapshot
             {
-                Validator = _bundleValidator,
+                Validator = activeValidator,
                 CachedAtUtc = now,
                 OkfResult = okfResult,
                 GraphValidation = graphValidation,
@@ -389,7 +397,7 @@ public sealed partial class NotesStorage
                 node_id = i.NodeId is not null ? i.NodeId.Value.AsDisplayString : null,
                 from = i.Edge is not null ? i.Edge.Value.From.AsDisplayString : null,
                 to = i.Edge is not null ? i.Edge.Value.To.AsDisplayString : null,
-                edge_kind = i.Edge is not null ? i.Edge.Value.Edge.Kind.ToString() : null
+                edge_kind = i.Edge is not null ? i.Edge.Value.Edge.Kind.WireName : null
             })
             .ToArray();
 
@@ -429,7 +437,7 @@ public sealed partial class NotesStorage
             graph_issues = graphIssues,
             atlas_issues = atlasFindings,
             findings = prioritizedOkfFindings
-        }, JsonOptions);
+        }, JsonNoNullsOptions);
     }
 
     private static string BuildGraphSliceJson(
@@ -455,7 +463,7 @@ public sealed partial class NotesStorage
                 knowledge_root = knowledgeDir,
                 seed = seed.Value,
                 error = "concept_not_found_in_graph"
-            }, JsonOptions);
+            }, JsonNoNullsOptions);
         }
 
         var slice = OkfBundleGraph.sliceNeighborhood(hops, seed, graph);
@@ -470,7 +478,7 @@ public sealed partial class NotesStorage
             {
                 from = b.From.AsDisplayString,
                 to = b.To.AsDisplayString,
-                kind = b.Edge.Kind.ToString(),
+                kind = b.Edge.Kind.WireName,
                 field = b.Edge.FieldName?.Value,
                 line = b.Edge.Line?.Value,
                 raw_target = b.Edge.RawTarget
@@ -489,7 +497,7 @@ public sealed partial class NotesStorage
             total_edges = slice.EdgeCount,
             nodes,
             edges
-        }, JsonOptions);
+        }, JsonNoNullsOptions);
     }
 
     private static string BuildGraphPathJson(
@@ -518,7 +526,7 @@ public sealed partial class NotesStorage
                 found = false,
                 length = 0,
                 steps = Array.Empty<object>()
-            }, JsonOptions);
+            }, JsonNoNullsOptions);
         }
 
         var steps = pathOpt.Value
@@ -526,7 +534,7 @@ public sealed partial class NotesStorage
             {
                 from = b.From.AsDisplayString,
                 to = b.To.AsDisplayString,
-                kind = b.Edge.Kind.ToString(),
+                kind = b.Edge.Kind.WireName,
                 field = b.Edge.FieldName?.Value,
                 line = b.Edge.Line?.Value,
                 raw_target = b.Edge.RawTarget
@@ -544,7 +552,7 @@ public sealed partial class NotesStorage
             found = true,
             length = steps.Length,
             steps
-        }, JsonOptions);
+        }, JsonNoNullsOptions);
     }
 
     private static string BuildGraphMermaidJson(
@@ -569,7 +577,7 @@ public sealed partial class NotesStorage
                 knowledge_root = knowledgeDir,
                 seed = seed.Value,
                 error = "concept_not_found_in_graph"
-            }, JsonOptions);
+            }, JsonNoNullsOptions);
         }
 
         var slice = OkfBundleGraph.sliceNeighborhood(hops, seed, graph);
@@ -583,10 +591,74 @@ public sealed partial class NotesStorage
             knowledge_root = knowledgeDir,
             seed = seed.Value,
             hops,
-            nodes = slice.NodeCount,
-            edges = slice.EdgeCount,
+            total_nodes = slice.NodeCount,
+            total_edges = slice.EdgeCount,
             mermaid
-        }, JsonOptions);
+        }, JsonNoNullsOptions);
+    }
+
+    private static string BuildGraphClosureJson(
+        string knowledgeDir,
+        string cacheState,
+        Graph<BundleNodeId, BundleNode, BundleEdge> graph,
+        string? conceptIdRaw,
+        bool reverse,
+        int limit)
+    {
+        var modeName = reverse ? "dependents" : "closure";
+        if (string.IsNullOrWhiteSpace(conceptIdRaw))
+            throw new ArgumentException($"concept_id is required for mode={modeName}.");
+
+        var seed = ConceptId.Parse(conceptIdRaw);
+        var seedNodeId = BundleNodeId.NewConcept(seed.Value);
+        if (!Graph.containsNode(seedNodeId, graph))
+        {
+            return JsonSerializer.Serialize(new
+            {
+                ok = false,
+                mode = modeName,
+                cache = cacheState,
+                knowledge_root = knowledgeDir,
+                seed = seed.Value,
+                error = "concept_not_found_in_graph"
+            }, JsonNoNullsOptions);
+        }
+
+        var ordered = OkfBundleGraph.dependencyClosure(reverse, Array.Empty<BundleEdgeKind>(), seed, graph);
+        var nodes = ordered
+            .Take(limit)
+            .Select((c, idx) =>
+            {
+                string? sortVal = null;
+                if (c.Extensions is not null && c.Extensions.TryGetValue("sort", out var sObj) && sObj is string sStr)
+                    sortVal = sStr;
+                return new
+                {
+                    order = idx + 1,
+                    id = c.Id.Value,
+                    path = c.Id.ToRelativeFilePath(),
+                    type = c.Kind.WireValue,
+                    title = c.Title,
+                    description = c.Description?.Value,
+                    status = c.Status.ToString().ToLowerInvariant(),
+                    domain = c.Atlas.Domain?.Value,
+                    sort = sortVal,
+                    contour = c.Atlas.Contour is not null ? c.Atlas.Contour.Value.WireValue : null
+                };
+            })
+            .ToArray();
+
+        return JsonSerializer.Serialize(new
+        {
+            ok = true,
+            mode = modeName,
+            cache = cacheState,
+            knowledge_root = knowledgeDir,
+            seed = seed.Value,
+            total_nodes = ordered.Length,
+            returned = nodes.Length,
+            nodes
+        }, JsonNoNullsOptions);
     }
 
     private sealed record ProjectedNode(
@@ -687,7 +759,7 @@ public sealed partial class NotesStorage
                 node_id = i.NodeId is not null ? i.NodeId.Value.AsDisplayString : null,
                 from = i.Edge is not null ? i.Edge.Value.From.AsDisplayString : null,
                 to = i.Edge is not null ? i.Edge.Value.To.AsDisplayString : null,
-                edge_kind = i.Edge is not null ? i.Edge.Value.Edge.Kind.ToString() : null
+                edge_kind = i.Edge is not null ? i.Edge.Value.Edge.Kind.WireName : null
             }).ToArray(),
             atlas_issues = atlasAll.Take(limit).Select(f => new
             {
@@ -723,13 +795,15 @@ public sealed partial class NotesStorage
         IReadOnlyDictionary<string, string>? where = null,
         bool includeFields = false,
         JsonElement? whereJson = null,
-        IReadOnlyList<string>? allowedRoots = null)
+        IReadOnlyList<string>? allowedRoots = null,
+        bool conceptsOnly = false)
     {
         var clampedLimit = Math.Clamp(limit, 1, 500);
         var parsedWhereFilter = ConceptFilterParser.ParseOptional(whereJson)
             ?? ConceptFilterParser.FromStringMap(where);
 
-        var hasGraphQuery = !string.IsNullOrWhiteSpace(type)
+        var hasGraphQuery = conceptsOnly
+            || !string.IsNullOrWhiteSpace(type)
             || !string.IsNullOrWhiteSpace(domain)
             || !string.IsNullOrWhiteSpace(world)
             || !string.IsNullOrWhiteSpace(contour)
@@ -844,7 +918,7 @@ public sealed partial class NotesStorage
             else if (FSharpOption<BundleEdgeKind>.get_IsSome(edgeKindOpt))
                 clauses.Add(ConceptFilter.NewEdgeKind(edgeKindOpt.Value));
 
-            if (!string.IsNullOrWhiteSpace(subdir))
+            if (!string.IsNullOrWhiteSpace(subdir) && !hubOnly)
                 clauses.Add(ConceptFilter.NewSubdir(subdir.Trim()));
 
             var combinedFilter = clauses.Count switch
@@ -902,6 +976,7 @@ public sealed partial class NotesStorage
             var validationObj = validate ? BuildValidationPayload(entry, clampedLimit, includeWarnings: includeWarnings) : null;
             return JsonSerializer.Serialize(new
             {
+                ok = true,
                 path = searchDir,
                 cache = cacheState,
                 typed = true,
@@ -910,7 +985,7 @@ public sealed partial class NotesStorage
                 hub = hubOnly,
                 files = projected,
                 validation = validationObj
-            }, JsonOptions);
+            }, JsonNoNullsOptions);
         }
 
         var option = hubOnly ? SearchOption.TopDirectoryOnly : SearchOption.AllDirectories;
@@ -955,13 +1030,15 @@ public sealed partial class NotesStorage
         var validationSummary = validate ? BuildValidationPayload(entry, clampedLimit, includeWarnings: includeWarnings) : null;
         return JsonSerializer.Serialize(new
         {
+            ok = true,
             path = searchDir,
             cache = cacheState,
             files,
             total = files.Length,
+            returned = files.Length,
             hub = hubOnly,
             validation = validationSummary
-        }, JsonOptions);
+        }, JsonNoNullsOptions);
     }
 
     private static bool IsUnderAllowedRoots(string relativePath, IReadOnlyList<string> allowedRoots)
@@ -1013,7 +1090,7 @@ public sealed partial class NotesStorage
                 {
                     to = b.To.AsDisplayString,
                     to_kind = NodeKindOf(b.To),
-                    kind = b.Edge.Kind.ToString(),
+                    kind = b.Edge.Kind.WireName,
                     field = b.Edge.FieldName?.Value,
                     to_type = targetConcept?.Kind.WireValue,
                     to_title = targetConcept?.Title
@@ -1030,7 +1107,7 @@ public sealed partial class NotesStorage
                 {
                     from = b.From.AsDisplayString,
                     from_kind = NodeKindOf(b.From),
-                    kind = b.Edge.Kind.ToString(),
+                    kind = b.Edge.Kind.WireName,
                     field = b.Edge.FieldName?.Value,
                     from_type = srcConcept?.Kind.WireValue,
                     from_title = srcConcept?.Title
@@ -1061,7 +1138,7 @@ public sealed partial class NotesStorage
     public string ValidateKnowledgeFile(string? knowledgePath, string filePath, string? knowledgeRootId = null)
     {
         var root = ResolveKnowledgeRoot(knowledgePath, knowledgeRootId);
-        var knowledgeDir = Path.GetFullPath(Path.Combine(root, KnowledgeDirName));
+        var knowledgeDir = ResolveBundleDir(root);
         if (!Directory.Exists(knowledgeDir))
         {
             return JsonSerializer.Serialize(new

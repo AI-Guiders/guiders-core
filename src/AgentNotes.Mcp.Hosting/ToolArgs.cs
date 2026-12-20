@@ -41,10 +41,18 @@ public static class ToolArgs
     }
 
     internal static string? OptionalKnowledgePath(IReadOnlyDictionary<string, JsonElement> args) =>
-        OptionalString(args, "knowledge_path");
+        OptionalString(args, "bundle")
+        ?? OptionalString(args, "bundle_path")
+        ?? OptionalString(args, "knowledge_path");
 
     internal static string? OptionalKnowledgeRootId(IReadOnlyDictionary<string, JsonElement> args) =>
-        OptionalString(args, "knowledge_root_id");
+        OptionalString(args, "root_id")
+        ?? OptionalString(args, "knowledge_root_id");
+
+    internal static JsonElement? OptionalJsonElement(IReadOnlyDictionary<string, JsonElement> args, string key) =>
+        args.TryGetValue(key, out var raw) && raw.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined)
+            ? raw
+            : null;
 
     internal static int GetIntOrDefault(IReadOnlyDictionary<string, JsonElement> args, string key, int defaultValue, int min, int max)
     {

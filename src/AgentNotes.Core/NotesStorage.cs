@@ -146,6 +146,9 @@ public sealed partial class NotesStorage
         return McpResolvePathsDefaults.DefaultsPair;
     }
 
+    internal static string ResolveBundleDir(string root) =>
+        OkfBundleLocator.ResolveBundleDirectory(root);
+
     public string GetKnowledgeFilePath(string? knowledgePath, string filePath, string? knowledgeRootId = null)
     {
         var root = ResolveKnowledgeRoot(knowledgePath, knowledgeRootId);
@@ -155,7 +158,7 @@ public sealed partial class NotesStorage
     private static string GetKnowledgeFilePathFromRoot(string root, string filePath)
     {
         var relative = ValidateKnowledgeRelativePath(filePath);
-        return Path.Combine(root, KnowledgeDirName, relative);
+        return Path.Combine(ResolveBundleDir(root), relative);
     }
 
     public string ReadKnowledgeFile(
@@ -226,19 +229,24 @@ public sealed partial class NotesStorage
     public string OutlineKnowledgeFile(string? knowledgePath, string filePath, int previewLines = 5, string? knowledgeRootId = null)
     {
         var root = ResolveKnowledgeRoot(knowledgePath, knowledgeRootId);
-        var knowledgeDir = Path.GetFullPath(Path.Combine(root, KnowledgeDirName));
+        var knowledgeDir = ResolveBundleDir(root);
         var fullPath = GetKnowledgeFilePathFromRoot(root, filePath);
+        var normPath = filePath.Replace('\\', '/').TrimStart('/');
+        var conceptId = ConceptId.TryParse(normPath, out var parsedCid) ? parsedCid.Value : null;
+
         if (!File.Exists(fullPath))
         {
             return JsonSerializer.Serialize(new
             {
-                mode = "outline",
-                file_path = filePath,
                 ok = false,
+                mode = "outline",
+                path = normPath,
+                file_path = filePath,
+                id = conceptId,
                 error = "file_not_found",
                 section_ids = Array.Empty<string>(),
                 sections = Array.Empty<object>(),
-            }, JsonOptions);
+            }, JsonNoNullsOptions);
         }
 
         var full = File.ReadAllText(fullPath, Encoding.UTF8);
@@ -252,23 +260,27 @@ public sealed partial class NotesStorage
             okfDoc = _conceptReader.Read(full);
             if (okfDoc.Frontmatter is not null)
             {
-                var fmMap = new Dictionary<string, object?>(StringComparer.Ordinal)
+                var fmMap = new Dictionary<string, object?>(StringComparer.Ordinal);
+                static void PutIfNonNull(Dictionary<string, object?> map, string key, object? value)
                 {
-                    ["type"] = okfDoc.Frontmatter.Type,
-                    ["title"] = okfDoc.Frontmatter.Title,
-                    ["description"] = okfDoc.Frontmatter.Description,
-                    ["status"] = okfDoc.Frontmatter.Status,
-                    ["superseded_by"] = okfDoc.Frontmatter.SupersededBy,
-                    ["stale_after"] = okfDoc.Frontmatter.StaleAfter,
-                    ["tags"] = okfDoc.Frontmatter.Tags,
-                    ["trust"] = okfDoc.GetTrustTier().ToString(),
-                };
+                    if (value is not null)
+                        map[key] = value;
+                }
+
+                PutIfNonNull(fmMap, "type", okfDoc.Frontmatter.Type);
+                PutIfNonNull(fmMap, "title", okfDoc.Frontmatter.Title);
+                PutIfNonNull(fmMap, "description", okfDoc.Frontmatter.Description);
+                PutIfNonNull(fmMap, "status", okfDoc.Frontmatter.Status);
+                PutIfNonNull(fmMap, "superseded_by", okfDoc.Frontmatter.SupersededBy);
+                PutIfNonNull(fmMap, "stale_after", okfDoc.Frontmatter.StaleAfter);
+                PutIfNonNull(fmMap, "tags", okfDoc.Frontmatter.Tags);
+                PutIfNonNull(fmMap, "trust", okfDoc.GetTrustTier().ToString());
                 if (okfDoc.Frontmatter.Extensions is not null)
                 {
                     foreach (var kv in okfDoc.Frontmatter.Extensions)
                     {
                         if (!fmMap.ContainsKey(kv.Key))
-                            fmMap[kv.Key] = NormalizeYamlForJson(kv.Value);
+                            PutIfNonNull(fmMap, kv.Key, NormalizeYamlForJson(kv.Value));
                     }
                 }
                 frontmatterSummary = fmMap;
@@ -312,9 +324,11 @@ public sealed partial class NotesStorage
 
             return JsonSerializer.Serialize(new
             {
-                mode = "outline",
-                file_path = filePath,
                 ok = true,
+                mode = "outline",
+                path = normPath,
+                file_path = filePath,
+                id = conceptId,
                 frontmatter = frontmatterSummary,
                 frontmatter_error = frontmatterError,
                 section_ids = sectionIds,
@@ -322,16 +336,18 @@ public sealed partial class NotesStorage
                 sections,
                 has_section_markers = true,
                 graph = graphSummary,
-            }, JsonOptions);
+            }, JsonNoNullsOptions);
         }
 
         if (okfDoc is null)
         {
             return JsonSerializer.Serialize(new
             {
-                mode = "outline",
-                file_path = filePath,
                 ok = true,
+                mode = "outline",
+                path = normPath,
+                file_path = filePath,
+                id = conceptId,
                 frontmatter = (object?)null,
                 frontmatter_error = frontmatterError,
                 section_ids = Array.Empty<string>(),
@@ -339,7 +355,7 @@ public sealed partial class NotesStorage
                 sections = Array.Empty<object>(),
                 has_section_markers = false,
                 graph = graphSummary,
-            }, JsonOptions);
+            }, JsonNoNullsOptions);
         }
 
         var outline = okfDoc.ExtractOutline();
@@ -365,9 +381,11 @@ public sealed partial class NotesStorage
 
         return JsonSerializer.Serialize(new
         {
-            mode = "outline",
-            file_path = filePath,
             ok = true,
+            mode = "outline",
+            path = normPath,
+            file_path = filePath,
+            id = conceptId,
             frontmatter = frontmatterSummary,
             frontmatter_error = frontmatterError,
             section_ids = headingIds,
@@ -375,7 +393,7 @@ public sealed partial class NotesStorage
             sections = mdSections,
             has_section_markers = false,
             graph = graphSummary,
-        }, JsonOptions);
+        }, JsonNoNullsOptions);
     }
 
     internal static object? NormalizeYamlForJson(object? value)
@@ -470,16 +488,17 @@ public sealed partial class NotesStorage
         IReadOnlyDictionary<string, string>? where = null,
         bool includeFields = false,
         JsonElement? whereJson = null,
-        IReadOnlyList<string>? allowedRoots = null)
+        IReadOnlyList<string>? allowedRoots = null,
+        bool conceptsOnly = false)
     {
         var root = ResolveKnowledgeRoot(knowledgePath, knowledgeRootId);
-        var knowledgeRoot = Path.Combine(root, KnowledgeDirName);
+        var knowledgeRoot = ResolveBundleDir(root);
         var hubOnly = IsKnowledgeHubList(subdir);
         var searchDir = hubOnly || string.IsNullOrWhiteSpace(subdir)
             ? knowledgeRoot
             : Path.Combine(knowledgeRoot, ValidateKnowledgeRelativePath(subdir.Trim().Replace('\\', '/')));
         if (!Directory.Exists(searchDir))
-            return JsonSerializer.Serialize(new { path = searchDir, files = Array.Empty<object>(), total = 0 }, JsonOptions);
+            return JsonSerializer.Serialize(new { ok = true, path = searchDir, files = Array.Empty<object>(), total = 0, returned = 0 }, JsonNoNullsOptions);
         return ListTypedKnowledgeFiles(
             knowledgeRoot,
             searchDir,
@@ -504,7 +523,8 @@ public sealed partial class NotesStorage
             where,
             includeFields,
             whereJson,
-            allowedRoots);
+            allowedRoots,
+            conceptsOnly);
     }
 
     /// <summary><c>subdir=.</c> = knowledge-root hub files only (no recursive dump).</summary>
@@ -557,7 +577,7 @@ public sealed partial class NotesStorage
         bool scopeOnly = false)
     {
         var root = ResolveKnowledgeRoot(knowledgePath, knowledgeRootId);
-        var knowledgeRoot = Path.Combine(root, KnowledgeDirName);
+        var knowledgeRoot = ResolveBundleDir(root);
         var searchDir = string.IsNullOrWhiteSpace(subdir)
             ? knowledgeRoot
             : Path.Combine(knowledgeRoot, ValidateKnowledgeRelativePath(subdir.Trim().Replace('\\', '/')));
@@ -578,12 +598,17 @@ public sealed partial class NotesStorage
 
     private void InvalidateKnowledgeTagIndex(string repoRoot, params string[] changedRelativePaths)
     {
-        var knowledgeDir = Path.Combine(repoRoot, KnowledgeDirName);
+        var knowledgeDir = ResolveBundleDir(repoRoot);
         KnowledgeTagIndex.Invalidate(knowledgeDir);
         InvalidateKnowledgeGraphCache(knowledgeDir, changedRelativePaths);
     }
 
     private static readonly JsonSerializerOptions JsonOptions = AigJson.Indented;
+
+    private static readonly JsonSerializerOptions JsonNoNullsOptions = new(AigJson.Indented)
+    {
+        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+    };
 
     public string WriteKnowledgeFile(string? knowledgePath, string filePath, string content, string? knowledgeRootId = null, bool allowShrink = false)
     {
@@ -932,9 +957,26 @@ public sealed partial class NotesStorage
     private static string? GitRepoRootFor(string rootDir) =>
         GitRootCache.GetOrAdd(rootDir, static dir => GitHelper.FindRepoRoot(dir));
 
-    /// <summary>ADR-027: refuse to overwrite a file that carries uncommitted external edits.</summary>
+    private static bool ShouldAutoCommitKnowledgeWrite(string root)
+    {
+        var bundleDir = ResolveBundleDir(root);
+        if (OkfBundleLocator.TryGetExplicitGitCommitMode(bundleDir, out var explicitAuto))
+            return explicitAuto;
+
+        if (!AgentNotesRuntime.IsConfigured)
+            return true;
+
+        return KnowledgeRootResolution.PathsEqual(
+            bundleDir,
+            ResolveBundleDir(AgentNotesRuntime.Settings.PrimaryKnowledgeRoot));
+    }
+
+    /// <summary>ADR-027: refuse to overwrite a file that carries uncommitted external edits when inline git commits are active.</summary>
     private static void EnsureGitCleanForWrite(string root, string fullPath, string knowledgeFilePath)
     {
+        if (!ShouldAutoCommitKnowledgeWrite(root))
+            return;
+
         var repo = GitRepoRootFor(root);
         if (repo is null)
             return; // unversioned root — startup check reports this loudly; writes proceed unprotected
@@ -947,9 +989,12 @@ public sealed partial class NotesStorage
                 "MCP не пишет поверх незакоммиченных правок (ADR-027).");
     }
 
-    /// <summary>ADR-027: path-scoped git commit right after the write (no debounce, no add -A).</summary>
+    /// <summary>ADR-027: path-scoped git commit right after the write (no debounce, no add -A) when inline git commits are active.</summary>
     private static void GitCommitKnowledge(string root, string fullPath, string operation)
     {
+        if (!ShouldAutoCommitKnowledgeWrite(root))
+            return;
+
         var repo = GitRepoRootFor(root);
         if (repo is null)
             return;

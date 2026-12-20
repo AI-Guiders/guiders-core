@@ -441,3 +441,69 @@ let ``BundleFileIndex recursive tree resolves suffix paths, aliases, collisions 
     let specOut, _ = OkfBundleGraph.conceptConnections (ConceptId.Parse "work/projects/alpha/spec") built.Graph
     Assert.Contains(specOut, fun b -> b.To = BundleNodeId.External "../../../../outside.md")
     Assert.Contains(specOut, fun b -> b.To = BundleNodeId.Reserved "index.md")
+
+[<Fact>]
+let ``OkfBundleGraph supports arbitrary OSN profile relations, sort_purity_guards OKFG004, HasIncoming, and dependencyClosure`` () =
+    let bundle =
+        BundleContent(
+            "mem://osn",
+            [ BundleFile("index.md", "---\nokf_version: \"0.3\"\ntitle: OSN Research\nosn_profile: \"open-science-network/v1\"\n---\n")
+              BundleFile(
+                  "claims/01-base.md",
+                  "---\ntype: Claim\ntitle: Base Axiom\nsort: M\nstatus: stable\n---\n")
+              BundleFile(
+                  "claims/02-derived.md",
+                  "---\ntype: Claim\ntitle: Derived Theorem\nsort: M\nstatus: stable\ndepends_on:\n  - claims/01-base.md\n---\n")
+              BundleFile(
+                  "claims/03-unproven.md",
+                  "---\ntype: Claim\ntitle: Unproven Claim\nsort: T\nstatus: draft\ndepends_on:\n  - claims/02-derived.md\n---\n")
+              BundleFile(
+                  "proofs/02-derived-lean4.md",
+                  "---\ntype: Proof\ntitle: Lean Proof\nsort: M\nstatus: stable\nprover: \"Lean 4\"\nproves: \"claims/02-derived.md\"\nfile: \"docs/external-chapter.md\"\n---\n")
+              BundleFile(
+                  "publications/paper.md",
+                  "---\ntype: Publication\ntitle: Paper\nsort: M\nstatus: stable\nsections:\n  - heading: \"Main\"\n    nodes:\n      - claims/02-derived.md\n---\n") ])
+
+    let graph = OkfBundleGraph.build ConceptFormatReader.Default bundle
+    let rules =
+        { BundleProfileRules.Default with
+            ProfileName = Some "open-science-network/v1"
+            SortPurityGuards = [ { SourceSort = "M"; ForbiddenDependencySorts = Set.ofList [ "T"; "M->T" ] } ]
+            EnableAtlasContourCheck = false }
+
+    let validRes = OkfBundleGraph.validateWithRules rules graph
+    Assert.True validRes.IsValid
+
+    // Unproven claims: type = Claim && NOT HasIncoming(Relation "proves")
+    let unproven =
+        OkfBundleGraph.filterConcepts
+            (ConceptFilter.andAll
+                [ ConceptFilter.eq "type" "Claim"
+                  ConceptFilter.notFilter (ConceptFilter.HasIncoming(BundleEdgeKind.Relation "proves")) ])
+            None
+            graph
+    Assert.Equal<string list>(
+        [ "claims/01-base"; "claims/03-unproven" ],
+        unproven |> List.map (fun c -> c.Id.Value))
+
+    // External artifact file: docs/external-chapter.md resolves as External, not Missing
+    let proofOut, _ = OkfBundleGraph.conceptConnections (ConceptId.Parse "proofs/02-derived-lean4") graph
+    Assert.Contains(proofOut, fun b -> b.Edge.Kind = BundleEdgeKind.Relation "proves" && b.To = BundleNodeId.Concept "claims/02-derived")
+    Assert.Contains(proofOut, fun b -> b.Edge.Kind = BundleEdgeKind.Relation "file" && b.To = BundleNodeId.External "docs/external-chapter.md")
+
+    // Transitive topological closure of Publication walks sections.nodes -> depends_on (prerequisites first!)
+    let closure = OkfBundleGraph.dependencyClosure false [] (ConceptId.Parse "publications/paper") graph
+    Assert.Equal<string list>(
+        [ "claims/01-base"; "claims/02-derived"; "publications/paper" ],
+        closure |> List.map (fun c -> c.Id.Value))
+
+    // Violating sort_purity_guards (M depending on T) triggers OKFG004
+    let badBundle =
+        BundleContent(
+            "mem://osn-bad",
+            [ BundleFile("index.md", "---\nokf_version: \"0.3\"\ntitle: Bad\n---\n")
+              BundleFile("claims/t-node.md", "---\ntype: Claim\ntitle: T Node\nsort: T\n---\n")
+              BundleFile("claims/m-bad.md", "---\ntype: Claim\ntitle: M Bad\nsort: M\ndepends_on:\n  - claims/t-node.md\n---\n") ])
+    let badValidation = OkfBundleGraph.build ConceptFormatReader.Default badBundle |> OkfBundleGraph.validateWithRules rules
+    Assert.False badValidation.IsValid
+    Assert.Contains(badValidation.Issues, fun i -> i.Code = "OKFG004")

@@ -68,18 +68,26 @@ public static class KnowledgeRootResolution
         if (!AgentNotesRuntime.IsConfigured)
             return;
 
-        var primary = AgentNotesRuntime.Settings.PrimaryKnowledgeRoot;
-        if (PathsEqual(resolvedRoot, primary))
-            return;
-
         var readOnly = AgentNotesRuntime.Settings.ReadOnlyKnowledgeRoots
-            .FirstOrDefault(r => PathsEqual(r.Path, resolvedRoot));
+            .FirstOrDefault(r =>
+                PathsEqual(r.Path, resolvedRoot)
+                || PathsEqual(OkfBundleLocator.ResolveBundleDirectory(r.Path), OkfBundleLocator.ResolveBundleDirectory(resolvedRoot)));
         if (readOnly is not null)
             throw new InvalidOperationException(
-                $"Knowledge root '{readOnly.Id}' is read-only. Writes are allowed only on primary ({primary}).");
+                $"Knowledge root '{readOnly.Id}' is read-only. Writes are allowed only on primary ({AgentNotesRuntime.Settings.PrimaryKnowledgeRoot}) or explicit standalone OKF bundles.");
+
+        var primary = AgentNotesRuntime.Settings.PrimaryKnowledgeRoot;
+        if (PathsEqual(resolvedRoot, primary)
+            || PathsEqual(OkfBundleLocator.ResolveBundleDirectory(resolvedRoot), OkfBundleLocator.ResolveBundleDirectory(primary)))
+        {
+            return;
+        }
+
+        if (OkfBundleLocator.TryResolveStandaloneBundle(resolvedRoot, out _))
+            return;
 
         throw new InvalidOperationException(
-            $"Writes are allowed only on primary knowledge root ({primary}), not '{resolvedRoot}'.");
+            $"Writes are allowed only on primary knowledge root ({primary}) or an explicit standalone OKF bundle, not '{resolvedRoot}'.");
     }
 
     internal static bool PathsEqual(string a, string b) =>

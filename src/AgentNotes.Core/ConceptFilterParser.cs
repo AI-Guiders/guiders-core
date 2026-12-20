@@ -44,9 +44,17 @@ internal static class ConceptFilterParser
         var clauses = new List<ConceptFilter>();
 
         string? connectedToRaw = null;
+        string? outgoingToRaw = null;
+        string? incomingFromRaw = null;
         string? edgeKindRaw = null;
+        string? hasOutgoingRaw = null;
+        string? hasIncomingRaw = null;
         var hasConnectedTo = false;
+        var hasOutgoingTo = false;
+        var hasIncomingFrom = false;
         var hasEdgeKind = false;
+        var hasOutgoing = false;
+        var hasIncoming = false;
 
         foreach (var prop in obj.EnumerateObject())
         {
@@ -57,15 +65,39 @@ internal static class ConceptFilterParser
                 hasConnectedTo = true;
                 connectedToRaw = ReadScalarOrNull(prop.Value, key);
             }
+            else if (key.Equals("outgoing_to", StringComparison.OrdinalIgnoreCase)
+                     || key.Equals("outgoingTo", StringComparison.OrdinalIgnoreCase))
+            {
+                hasOutgoingTo = true;
+                outgoingToRaw = ReadScalarOrNull(prop.Value, key);
+            }
+            else if (key.Equals("incoming_from", StringComparison.OrdinalIgnoreCase)
+                     || key.Equals("incomingFrom", StringComparison.OrdinalIgnoreCase))
+            {
+                hasIncomingFrom = true;
+                incomingFromRaw = ReadScalarOrNull(prop.Value, key);
+            }
             else if (key.Equals("edge_kind", StringComparison.OrdinalIgnoreCase)
                      || key.Equals("edgeKind", StringComparison.OrdinalIgnoreCase))
             {
                 hasEdgeKind = true;
                 edgeKindRaw = ReadScalarOrNull(prop.Value, key);
             }
+            else if (key.Equals("has_outgoing", StringComparison.OrdinalIgnoreCase)
+                     || key.Equals("hasOutgoing", StringComparison.OrdinalIgnoreCase))
+            {
+                hasOutgoing = true;
+                hasOutgoingRaw = ReadScalarOrNull(prop.Value, key);
+            }
+            else if (key.Equals("has_incoming", StringComparison.OrdinalIgnoreCase)
+                     || key.Equals("hasIncoming", StringComparison.OrdinalIgnoreCase))
+            {
+                hasIncoming = true;
+                hasIncomingRaw = ReadScalarOrNull(prop.Value, key);
+            }
         }
 
-        if (hasConnectedTo || hasEdgeKind)
+        if (hasConnectedTo || hasOutgoingTo || hasIncomingFrom || hasEdgeKind)
         {
             var ekOpt = FSharpOption<BundleEdgeKind>.None;
             if (!string.IsNullOrWhiteSpace(edgeKindRaw))
@@ -77,13 +109,35 @@ internal static class ConceptFilterParser
             }
 
             if (!string.IsNullOrWhiteSpace(connectedToRaw))
-            {
                 clauses.Add(ConceptFilter.NewConnectedTo(ParseNodeId(connectedToRaw), ekOpt));
-            }
-            else if (FSharpOption<BundleEdgeKind>.get_IsSome(ekOpt))
+
+            if (!string.IsNullOrWhiteSpace(outgoingToRaw))
+                clauses.Add(ConceptFilter.NewOutgoingTo(ParseNodeId(outgoingToRaw), ekOpt));
+
+            if (!string.IsNullOrWhiteSpace(incomingFromRaw))
+                clauses.Add(ConceptFilter.NewIncomingFrom(ParseNodeId(incomingFromRaw), ekOpt));
+
+            if (string.IsNullOrWhiteSpace(connectedToRaw)
+                && string.IsNullOrWhiteSpace(outgoingToRaw)
+                && string.IsNullOrWhiteSpace(incomingFromRaw)
+                && FSharpOption<BundleEdgeKind>.get_IsSome(ekOpt))
             {
                 clauses.Add(ConceptFilter.NewEdgeKind(ekOpt.Value));
             }
+        }
+
+        if (hasOutgoing && !string.IsNullOrWhiteSpace(hasOutgoingRaw))
+        {
+            var parsedOut = BundleEdgeKindModule.parse(hasOutgoingRaw)
+                ?? throw new ArgumentException($"Unsupported has_outgoing edge_kind '{hasOutgoingRaw}'.");
+            clauses.Add(ConceptFilter.NewHasOutgoing(parsedOut.Value));
+        }
+
+        if (hasIncoming && !string.IsNullOrWhiteSpace(hasIncomingRaw))
+        {
+            var parsedIn = BundleEdgeKindModule.parse(hasIncomingRaw)
+                ?? throw new ArgumentException($"Unsupported has_incoming edge_kind '{hasIncomingRaw}'.");
+            clauses.Add(ConceptFilter.NewHasIncoming(parsedIn.Value));
         }
 
         foreach (var prop in obj.EnumerateObject())
@@ -94,8 +148,16 @@ internal static class ConceptFilterParser
 
             if (key.Equals("connected_to", StringComparison.OrdinalIgnoreCase)
                 || key.Equals("connectedTo", StringComparison.OrdinalIgnoreCase)
+                || key.Equals("outgoing_to", StringComparison.OrdinalIgnoreCase)
+                || key.Equals("outgoingTo", StringComparison.OrdinalIgnoreCase)
+                || key.Equals("incoming_from", StringComparison.OrdinalIgnoreCase)
+                || key.Equals("incomingFrom", StringComparison.OrdinalIgnoreCase)
                 || key.Equals("edge_kind", StringComparison.OrdinalIgnoreCase)
-                || key.Equals("edgeKind", StringComparison.OrdinalIgnoreCase))
+                || key.Equals("edgeKind", StringComparison.OrdinalIgnoreCase)
+                || key.Equals("has_outgoing", StringComparison.OrdinalIgnoreCase)
+                || key.Equals("hasOutgoing", StringComparison.OrdinalIgnoreCase)
+                || key.Equals("has_incoming", StringComparison.OrdinalIgnoreCase)
+                || key.Equals("hasIncoming", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }

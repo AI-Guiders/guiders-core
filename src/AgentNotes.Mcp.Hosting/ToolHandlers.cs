@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AgentNotes.Core;
+using ModelContextProtocol.Protocol;
 
 public sealed class ToolHandlers
 {
@@ -8,6 +9,35 @@ public sealed class ToolHandlers
     public ToolHandlers(NotesStorage storage)
     {
         _storage = storage;
+    }
+
+    /// <summary>
+    /// Builds an MCP-compliant <see cref="CallToolResult"/>: populates both <c>Content</c> (text)
+    /// and <c>StructuredContent</c> (parsed JSON object) on non-error object responses, and omits
+    /// <c>StructuredContent</c> when <paramref name="isError"/> is <c>true</c>.
+    /// </summary>
+    public static CallToolResult CreateCallToolResult(string text, bool isError)
+    {
+        JsonElement? structured = null;
+        if (!isError && text.AsSpan().TrimStart().StartsWith("{", StringComparison.Ordinal))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(text);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                    structured = doc.RootElement.Clone();
+            }
+            catch (JsonException)
+            {
+            }
+        }
+
+        return new CallToolResult
+        {
+            Content = [new TextContentBlock { Text = text }],
+            StructuredContent = structured,
+            IsError = isError
+        };
     }
 
     /// <summary>Primary knowledge root from TOML makes hot tools workspace-independent (CDP-ADR-0210 v0).</summary>
@@ -23,6 +53,9 @@ public sealed class ToolHandlers
 
     public bool IsWriteLikeTool(string name) =>
         name is
+            "okf_add" or
+            "okf_update" or
+            "okf_delete" or
             "write_agent_notes" or
             "append_agent_notes" or
             "upsert_agent_notes_section" or
@@ -67,6 +100,19 @@ public sealed class ToolHandlers
     public string Handle(string toolName, IReadOnlyDictionary<string, JsonElement> args) =>
         toolName switch
         {
+            // Public 5 universal OKF v0.3 graph tools
+            "okf_list" => ListKnowledgeFiles(args, conceptsOnly: true),
+            "okf_get" => GetConcept(args, jsonEnvelope: true),
+            "okf_add" => KbAdd(args),
+            "okf_update" => KbUpdate(args),
+            "okf_delete" => KbDelete(args),
+
+            // Internal compatibility routes (not exposed in ToolCatalog; kept for in-proc CdpMcp host bridge)
+            "kb_add" => KbAdd(args),
+            "kb_get" => GetConcept(args, jsonEnvelope: false),
+            "kb_update" => KbUpdate(args),
+            "kb_delete" => KbDelete(args),
+            "kb_list" => ListKnowledgeFiles(args, conceptsOnly: false),
             "memory_health" => MemoryHealth(args),
             "route_context" => RouteContext(args),
             "write_agent_notes" => Write(args),
@@ -82,19 +128,13 @@ public sealed class ToolHandlers
             "compact_hot_context" => CompactHotContext(args),
             "validate_sections" => ValidateSections(args),
             "normalize_sections" => NormalizeSections(args),
-            "kb_add" => KbAdd(args),
-            "kb_get" => KbGet(args),
-            "kb_update" => KbUpdate(args),
-            "kb_delete" => KbDelete(args),
-            "kb_list" => ListKnowledgeFiles(args),
-            // Internal compatibility routes (not exposed in ToolCatalog; kept for CdpMcp host bridge until migrated)
             "write_knowledge_file" => WriteKnowledgeFile(args),
             "append_knowledge_file" => AppendKnowledgeFile(args),
             "upsert_knowledge_section" => UpsertKnowledgeSection(args),
             "delete_knowledge_section" => DeleteKnowledgeSection(args),
             "delete_knowledge_file" => DeleteKnowledgeFile(args),
             "read_knowledge_file" => ReadKnowledgeFile(args),
-            "list_knowledge_files" => ListKnowledgeFiles(args),
+            "list_knowledge_files" => ListKnowledgeFiles(args, conceptsOnly: false),
             "knowledge_tags" => KnowledgeTags(args),
             "recall_knowledge" => RecallKnowledge(args),
             "get_definition" => GetDefinition(args),
@@ -271,12 +311,13 @@ public sealed class ToolHandlers
         return _storage.AddConcept(req);
     }
 
-    private string KbGet(IReadOnlyDictionary<string, JsonElement> args)
+    private string GetConcept(IReadOnlyDictionary<string, JsonElement> args, bool jsonEnvelope)
     {
         var knowledgePath = ToolArgs.OptionalKnowledgePath(args);
         var knowledgeRootId = ToolArgs.OptionalKnowledgeRootId(args);
         var pathOrId = ToolArgs.OptionalString(args, "path") ?? ToolArgs.OptionalString(args, "id");
         var where = ToolArgs.OptionalStringMap(args, "where");
+        var whereJson = ToolArgs.OptionalJsonElement(args, "where");
         var mode = ToolArgs.OptionalString(args, "mode") ?? "outline";
         var section = ToolArgs.OptionalString(args, "section");
         var target = ToolArgs.OptionalString(args, "target") ?? ToolArgs.OptionalString(args, "target_path");
@@ -295,7 +336,9 @@ public sealed class ToolHandlers
             previewLines,
             offset,
             limit,
-            knowledgeRootId);
+            knowledgeRootId,
+            whereJson,
+            jsonEnvelope);
     }
 
     private string KbUpdate(IReadOnlyDictionary<string, JsonElement> args)
@@ -318,7 +361,8 @@ public sealed class ToolHandlers
             AppendBody: ToolArgs.OptionalString(args, "append_body"),
             MoveTo: ToolArgs.OptionalString(args, "move_to"),
             KnowledgePath: ToolArgs.OptionalKnowledgePath(args),
-            KnowledgeRootId: ToolArgs.OptionalKnowledgeRootId(args));
+            KnowledgeRootId: ToolArgs.OptionalKnowledgeRootId(args),
+            WhereJson: ToolArgs.OptionalJsonElement(args, "where"));
         return _storage.UpdateConcept(req);
     }
 
@@ -328,8 +372,9 @@ public sealed class ToolHandlers
         var knowledgeRootId = ToolArgs.OptionalKnowledgeRootId(args);
         var pathOrId = ToolArgs.OptionalString(args, "path") ?? ToolArgs.OptionalString(args, "id");
         var where = ToolArgs.OptionalStringMap(args, "where");
+        var whereJson = ToolArgs.OptionalJsonElement(args, "where");
         var force = ToolArgs.GetBoolOrDefault(args, "force", false);
-        return _storage.DeleteConcept(knowledgePath, pathOrId, where, force, knowledgeRootId);
+        return _storage.DeleteConcept(knowledgePath, pathOrId, where, force, knowledgeRootId, whereJson);
     }
 
     private string WriteKnowledgeFile(IReadOnlyDictionary<string, JsonElement> args)
@@ -419,7 +464,7 @@ public sealed class ToolHandlers
         return _storage.ReadKnowledgeFile(knowledgePath, filePath, from, take, knowledgeRootId);
     }
 
-    private string ListKnowledgeFiles(IReadOnlyDictionary<string, JsonElement> args)
+    private string ListKnowledgeFiles(IReadOnlyDictionary<string, JsonElement> args, bool conceptsOnly)
     {
         var knowledgePath = ToolArgs.OptionalKnowledgePath(args);
         var knowledgeRootId = ToolArgs.OptionalKnowledgeRootId(args);
@@ -440,10 +485,7 @@ public sealed class ToolHandlers
         var validate = ToolArgs.GetBoolOrDefault(args, "validate", false);
         var includeWarnings = ToolArgs.GetBoolOrDefault(args, "include_warnings", false);
         var limit = ToolArgs.GetIntOrDefault(args, "limit", 200, 1, 500);
-        JsonElement? whereJson = args.TryGetValue("where", out var whereEl)
-            && whereEl.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined)
-            ? whereEl
-            : null;
+        var whereJson = ToolArgs.OptionalJsonElement(args, "where");
         var includeFields = ToolArgs.GetBoolOrDefault(args, "include_fields", false);
         var allowedRoots = ToolArgs.OptionalStringArray(args, "allowed_roots");
         return _storage.ListKnowledgeFiles(
@@ -469,7 +511,8 @@ public sealed class ToolHandlers
             where: null,
             includeFields: includeFields,
             whereJson: whereJson,
-            allowedRoots: allowedRoots);
+            allowedRoots: allowedRoots,
+            conceptsOnly: conceptsOnly);
     }
 
     private string RecallKnowledge(IReadOnlyDictionary<string, JsonElement> args)
